@@ -1,0 +1,2920 @@
+//! The prose editor: one rope buffer, soft wrap to the window's width, a direction per paragraph,
+//! a caret and selection through mixed Persian and English, IME input, and Live Preview of
+//! Markdown inline (styled as GTK nevis, markup hidden away from the lines being edited, links
+//! followed; `markdown.rs`) and its blocks (`blocks.rs`): panels behind, marks over the text,
+//! and whole blocks drawn in place of their lines, which keep no height of their own.
+//!
+//! Only the paragraphs in view are shaped and drawn (plus one above and one below, so ↑ and ↓
+//! always land on a laid-out row). Scrolling keeps an anchor (the top paragraph and how far it
+//! is scrolled into), so a 1 MB note is never laid out whole; wrapped heights are cached per
+//! paragraph for the scroll walk. Caret and hit-testing come from `lines::Lines` (bidi-aware),
+//! one paragraph at a time.
+//!
+//! The input handling follows Zed's GPUI `examples/input.rs` by way of loom's
+//! `ui/src/text_input.rs` (loom commit c8f5995; Apache-2.0 for Zed's part, Copyright Zed
+//! Industries, Inc., licence in `vendor/zed/LICENSE-APACHE`).
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use futures::StreamExt;
+use gpui::EventEmitter;
+use gpui::{
+    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId,
+    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, PromptLevel, ScrollEvent, ShapedLine, StrikethroughStyle, Style, Subscription,
+    Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div,
+    fill, point, prelude::*, px, relative, size,
+};
+use notify::Watcher;
+use ropey::Rope;
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::bench::Bench;
+use crate::blocks::{self, Drawing, Formula, Paint};
+use crate::file::{self, Disk, Stamp};
+use crate::history::History;
+use crate::lines::Lines;
+use crate::markdown::{self, Styling, View};
+use crate::syntax::Highlights;
+use crate::theme::{Theme, hsla};
+use crate::{aids, bidi, fonts, gutter, words};
+use nevis_core::color::Rgb;
+use nevis_core::links;
+use nevis_core::style::{self, Block, Kind, Mark};
+use nevis_core::tables;
+
+mod attach;
+mod complete;
+mod find;
+mod reading;
+mod spelling;
+
+actions!(
+    editor,
+    [
+        Backspace,
+        Delete,
+        /// Deletes from the caret to the start of the word before it.
+        DeleteWordBack,
+        /// Deletes from the caret to the end of the word after it.
+        DeleteWordForward,
+        Left,
+        Right,
+        Up,
+        Down,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        /// One word left or right on screen (forward in a right-to-left paragraph).
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        /// To the start or end of the paragraph, or of the one before or after.
+        ParagraphUp,
+        ParagraphDown,
+        /// To the start or end of the wrapped row.
+        Home,
+        End,
+        SelectHome,
+        SelectEnd,
+        /// To the start or end of the note.
+        NoteStart,
+        NoteEnd,
+        SelectNoteStart,
+        SelectNoteEnd,
+        PageUp,
+        PageDown,
+        SelectPageUp,
+        SelectPageDown,
+        SelectAll,
+        /// A line break; in Markdown it continues a list or quote, or adds a table row.
+        Enter,
+        /// A line break only: no list continued, no indent.
+        Newline,
+        /// The next table cell, or spaces to the next tab stop, or the selected lines indented.
+        Tab,
+        /// The previous table cell, or one indent off the lines.
+        Outdent,
+        /// The caret's lines (or the selected ones) swap with the line above or below.
+        MoveLinesUp,
+        MoveLinesDown,
+        /// Makes a Markdown link of the selection, or an empty one.
+        MakeLink,
+        /// Table commands, on the caret's cell.
+        TableAddColumn,
+        TableDeleteColumn,
+        TableAlignLeft,
+        TableAlignCenter,
+        TableAlignRight,
+        Undo,
+        Redo,
+        Copy,
+        Cut,
+        Paste,
+        Save,
+        /// Saves under a new name, asked for in the file dialog.
+        SaveAs,
+        /// Shows or hides the line numbers (Settings → Line numbers).
+        ToggleLineNumbers,
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    find::bind_keys(cx);
+    let context = Some("Editor");
+    cx.bind_keys([
+        KeyBinding::new("backspace", Backspace, context),
+        KeyBinding::new("shift-backspace", Backspace, context),
+        KeyBinding::new("delete", Delete, context),
+        KeyBinding::new("ctrl-backspace", DeleteWordBack, context),
+        KeyBinding::new("ctrl-delete", DeleteWordForward, context),
+        KeyBinding::new("left", Left, context),
+        KeyBinding::new("right", Right, context),
+        KeyBinding::new("up", Up, context),
+        KeyBinding::new("down", Down, context),
+        KeyBinding::new("shift-left", SelectLeft, context),
+        KeyBinding::new("shift-right", SelectRight, context),
+        KeyBinding::new("shift-up", SelectUp, context),
+        KeyBinding::new("shift-down", SelectDown, context),
+        KeyBinding::new("ctrl-left", WordLeft, context),
+        KeyBinding::new("ctrl-right", WordRight, context),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, context),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, context),
+        KeyBinding::new("ctrl-up", ParagraphUp, context),
+        KeyBinding::new("ctrl-down", ParagraphDown, context),
+        KeyBinding::new("home", Home, context),
+        KeyBinding::new("end", End, context),
+        KeyBinding::new("shift-home", SelectHome, context),
+        KeyBinding::new("shift-end", SelectEnd, context),
+        KeyBinding::new("ctrl-home", NoteStart, context),
+        KeyBinding::new("ctrl-end", NoteEnd, context),
+        KeyBinding::new("ctrl-shift-home", SelectNoteStart, context),
+        KeyBinding::new("ctrl-shift-end", SelectNoteEnd, context),
+        KeyBinding::new("pageup", PageUp, context),
+        KeyBinding::new("pagedown", PageDown, context),
+        KeyBinding::new("shift-pageup", SelectPageUp, context),
+        KeyBinding::new("shift-pagedown", SelectPageDown, context),
+        KeyBinding::new("ctrl-a", SelectAll, context),
+        KeyBinding::new("enter", Enter, context),
+        KeyBinding::new("shift-enter", Newline, context),
+        KeyBinding::new("tab", Tab, context),
+        KeyBinding::new("shift-tab", Outdent, context),
+        KeyBinding::new("alt-up", MoveLinesUp, context),
+        KeyBinding::new("alt-down", MoveLinesDown, context),
+        KeyBinding::new("ctrl-k", MakeLink, context),
+        KeyBinding::new("ctrl-z", Undo, context),
+        KeyBinding::new("ctrl-shift-z", Redo, context),
+        KeyBinding::new("ctrl-c", Copy, context),
+        KeyBinding::new("ctrl-insert", Copy, context),
+        KeyBinding::new("ctrl-x", Cut, context),
+        KeyBinding::new("shift-delete", Cut, context),
+        KeyBinding::new("ctrl-v", Paste, context),
+        KeyBinding::new("shift-insert", Paste, context),
+        KeyBinding::new("ctrl-s", Save, context),
+        KeyBinding::new("ctrl-shift-s", SaveAs, context),
+        KeyBinding::new("ctrl-shift-l", ToggleLineNumbers, context),
+    ]);
+    spelling::bind_keys(cx);
+    complete::bind_keys(cx);
+}
+
+const LINE_HEIGHT: f32 = 1.6;
+/// Space left and right of the text column, and above the first paragraph.
+const PAD: Pixels = px(40.);
+
+/// How much larger a heading of each level is drawn (index 0: a paragraph), as GTK nevis's.
+pub const HEADING_SCALE: [f32; 7] = [1.0, 1.6, 1.3, 1.12, 1.0, 1.0, 0.9];
+/// Notes up to this size are styled before the frame that shows an edit; larger ones in the
+/// background (a 1 MB note takes about 20 ms to parse), their styling moved along meanwhile.
+const STYLED_AT_ONCE: usize = 128 * 1024;
+
+/// One paragraph as last laid out, in screen coordinates.
+struct Shown {
+    line: usize,
+    /// Its first byte in the buffer, and its length there (without the '\n').
+    start: usize,
+    len: usize,
+    top: Pixels,
+    height: Pixels,
+    line_height: Pixels,
+    view: View,
+    lines: Lines,
+    /// In a block drawn whole: no text shows.
+    drawn: bool,
+}
+
+/// A paragraph shaped for drawing.
+struct Shaped {
+    view: View,
+    line: WrappedLine,
+    line_height: Pixels,
+    /// Room under its text: for the pictures under it, or (with no text) its block's drawing.
+    extra: Pixels,
+    /// The first line of a block drawn whole: the drawing (its other lines have no height).
+    drawing: Option<Rc<Drawing>>,
+    drawn: bool,
+    /// Pictures drawn in a row under its text, as big as they are drawn.
+    pictures: Vec<(Arc<gpui::RenderImage>, gpui::Size<Pixels>)>,
+    /// Room under it all: under the rendered note's last line, the notes linking to it.
+    under: Pixels,
+}
+
+impl Shaped {
+    fn height(&self) -> Pixels {
+        self.line.size(self.line_height).height + self.extra + self.under
+    }
+}
+
+/// Drawings by a block's kind and source (none where it can't be drawn).
+type Drawings = HashMap<(Block, String), Option<Rc<Drawing>>>;
+
+/// A picture Live Preview shows, loaded in the background (GPUI's image loader).
+enum Picture {
+    Loading,
+    Loaded(Arc<gpui::RenderImage>),
+    Failed,
+}
+
+/// What the editor asks of the window around it (`tabs.rs`).
+pub enum Event {
+    /// Follow a link to a note or file (its path part, decoded: `Plans`, `Trips/Sicily.md`),
+    /// found through the folder (`tabs.rs`): in a tab of its own when `new_tab`.
+    Link { target: String, heading: Option<String>, new_tab: bool },
+    /// A #tag was clicked: search the folder for it.
+    Tag(String),
+    /// Open this file (a note linking here, under the rendered one): in a tab of its own when
+    /// `new_tab`.
+    Open { path: PathBuf, new_tab: bool },
+    /// The rendered half of a side-by-side view, double-clicked here (a byte of its text, the
+    /// source's too): the source to edit there.
+    EditAt(usize),
+    /// The rendered half of a side-by-side view: this checkbox (its "[ ]"'s bytes) clicked, to
+    /// tick in the source.
+    Tick(Range<usize>),
+    /// The rendered half of a side-by-side view: Ctrl+S there saves the source.
+    Save,
+    /// The view scrolled (a rendered half beside it follows).
+    Scrolled,
+    /// The tab may close now (its unsaved changes were saved or let go).
+    Close,
+}
+
+impl EventEmitter<Event> for Editor {}
+
+pub struct Editor {
+    focus: FocusHandle,
+    pub rope: Rope,
+    /// Empty for a note not saved yet (no file).
+    path: PathBuf,
+    pub sel: Range<usize>,
+    reversed: bool,
+    marked: Option<Range<usize>>,
+    /// An IME composition under way: where it started, the text it replaced and the selection
+    /// before it, so the committed text is one undo step.
+    compose: Option<(usize, String, Range<usize>)>,
+    history: History,
+    /// The x that ↑ ↓ and Page Up/Down keep, until another move.
+    goal_x: Option<Pixels>,
+    keep_goal: bool,
+    /// The paragraph at the top of the view and how far it is scrolled up past the top.
+    top_line: usize,
+    top_offset: Pixels,
+    /// Scrolling asked for since the last layout.
+    pub pending_scroll: Pixels,
+    /// Scroll so the caret shows on the next layout.
+    reveal: bool,
+    /// Page Up/Down: the screen point the caret goes to once the page has scrolled, and whether
+    /// it selects, and whether it goes down.
+    page_caret: Option<(Point<Pixels>, bool, bool)>,
+    view_height: Pixels,
+    /// Wrapped height of each paragraph with its markup hidden, at `heights_width`.
+    heights: Vec<Option<Pixels>>,
+    heights_width: Pixels,
+    shown: Vec<Shown>,
+    text_left: Pixels,
+    selecting: bool,
+    /// What a drag selects by (1 characters, 2 words, 3 paragraphs) and the first click's range.
+    drag: (usize, Range<usize>),
+    pub bench: Option<Bench>,
+    dev_input_done: bool,
+    /// Text size in pixels: the settings' points, at 96 dpi as GTK's.
+    font_size: f32,
+    theme: Theme,
+    /// Markdown is in Live Preview, in the text font; anything else is source, in the code font.
+    markdown: bool,
+    /// Live Preview hides markup away from the lines being edited (the setting; else Markdown
+    /// is styled with its markup shown).
+    live: bool,
+    /// Markdown's styling (`None` until first parsed); the text's version, counted up by every
+    /// change; the background parse under way, and the edits made since it started (moved
+    /// onto its result).
+    styled: Option<Styling>,
+    version: u64,
+    parsing: Option<Task<()>>,
+    edits: Vec<(usize, usize, usize)>,
+    /// The pointer is on a link a click follows.
+    hand: bool,
+    /// The file as last loaded or saved (`None`: not on disk yet).
+    disk: Option<Stamp>,
+    /// The user kept their version over a newer one on disk: not asked again until a save.
+    kept_mine: bool,
+    /// A question is on screen.
+    asking: bool,
+    /// Shown after the name in the title ("new file", "deleted on disk").
+    note: Option<&'static str>,
+    find: find::FindState,
+    spell: spelling::SpellState,
+    complete: complete::CompleteState,
+    /// The folder the window shows (its sidebar's), if any: links complete in its vault.
+    pub window_folder: Option<PathBuf>,
+    /// Live Preview's drawings of blocks by kind and source (none for one that can't be drawn,
+    /// shown as written), the pictures by file, formulas by LaTeX and size; and where each
+    /// checkbox was last drawn, with its "[ ]".
+    drawings: RefCell<Drawings>,
+    pictures: RefCell<HashMap<PathBuf, Picture>>,
+    picture_wait: Option<Task<()>>,
+    formulas: RefCell<HashMap<(String, u32), Rc<Formula>>>,
+    dollar_width: Cell<Option<Pixels>>,
+    tasks: blocks::Tasks,
+    /// Code colours, line by line (none for Markdown and plain text).
+    pub syntax: Highlights,
+    /// Line numbers show beside the text.
+    line_numbers: bool,
+    /// The rendered view (`reading.rs`) and what it keeps.
+    reading: reading::Reading,
+    _watch: Option<(notify::RecommendedWatcher, Task<()>)>,
+    _theme_changed: Subscription,
+    /// Follows Settings (`prefs::Current`): size, Live Preview, line numbers, spelling, width.
+    _settings_changed: Subscription,
+    /// Text is centred in a readable column (Settings → Width).
+    centered: bool,
+    /// With autosave on: the save waiting for typing to stop, and the text's version it is for.
+    autosave_due: Option<(u64, Task<()>)>,
+}
+
+fn is_markdown(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e, "md" | "markdown" | "mdown" | "mkd" | "mkdn"))
+}
+
+impl Editor {
+    /// `disk`: the file's stamp, taken before `text` was read from it.
+    pub fn new(
+        path: PathBuf,
+        text: &str,
+        disk: Option<Stamp>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let rope = Rope::from_str(text);
+        let lines = rope.len_lines();
+        let mut editor = Editor {
+            focus: cx.focus_handle(),
+            rope,
+            sel: 0..0,
+            reversed: false,
+            marked: None,
+            compose: None,
+            history: History::new(),
+            goal_x: None,
+            keep_goal: false,
+            top_line: 0,
+            top_offset: px(0.),
+            pending_scroll: px(0.),
+            reveal: false,
+            page_caret: None,
+            view_height: px(0.),
+            heights: vec![None; lines],
+            heights_width: px(0.),
+            shown: Vec::new(),
+            text_left: px(0.),
+            selecting: false,
+            drag: (1, 0..0),
+            bench: Bench::from_env(),
+            dev_input_done: false,
+            font_size: nevis_core::settings::get().text_size as f32 * 4. / 3.,
+            theme: cx.global::<Theme>().clone(),
+            // A new note is a Markdown note.
+            markdown: is_markdown(&path) || path.as_os_str().is_empty(),
+            live: nevis_core::settings::get().live_preview,
+            styled: None,
+            version: 0,
+            parsing: None,
+            edits: Vec::new(),
+            hand: false,
+            disk,
+            kept_mine: false,
+            asking: false,
+            note: (disk.is_none() && !path.as_os_str().is_empty()).then_some("new file"),
+            find: find::FindState::new(cx),
+            spell: spelling::SpellState::new(),
+            complete: complete::CompleteState::default(),
+            window_folder: None,
+            drawings: RefCell::default(),
+            pictures: RefCell::default(),
+            picture_wait: None,
+            formulas: RefCell::default(),
+            dollar_width: Cell::new(None),
+            tasks: Vec::new(),
+            syntax: Highlights::new(&path, lines, is_markdown(&path)),
+            line_numbers: nevis_core::settings::get().line_numbers,
+            reading: reading::Reading::default(),
+            _watch: None,
+            _settings_changed: cx.observe_global::<crate::prefs::Current>(Self::follow_settings),
+            centered: nevis_core::settings::get().centered,
+            autosave_due: None,
+            _theme_changed: cx.observe_global::<Theme>(|editor, cx| {
+                editor.theme = cx.global::<Theme>().clone();
+                // The fonts may have changed with it, and the drawings' colours.
+                editor.heights.fill(None);
+                editor.forget_drawings();
+                cx.notify();
+            }),
+            path,
+        };
+        editor.watch(window, cx);
+        editor.reading.on = editor.opens_rendered(text);
+        editor.with_dev_selection()
+    }
+
+    /// Follows the file's folder (a file is often replaced by a rename, which a watch on the
+    /// file itself would lose), and looks at the file 200 ms after the last change there.
+    fn watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._watch = None;
+        let target = file::target(&self.path);
+        let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+            return;
+        };
+        let name = name.to_owned();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if event.is_ok_and(|e| {
+                !matches!(e.kind, notify::EventKind::Access(_))
+                    && e.paths.iter().any(|p| p.file_name() == Some(&name))
+            }) {
+                // The receiver is gone only with the editor.
+                tx.unbounded_send(()).ok();
+            }
+        });
+        let watcher = watcher.and_then(|mut w| w.watch(dir, notify::RecursiveMode::NonRecursive).map(|()| w));
+        let watcher = match watcher {
+            Ok(watcher) => watcher,
+            Err(err) => {
+                eprintln!("nevis-gpui: {} not followed: {err}", dir.display());
+                return;
+            }
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while rx.next().await.is_some() {
+                // Programs often write a file in several steps; look once they are done.
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                while rx.try_recv().is_ok() {}
+                if this
+                    .update_in(cx, |editor, window, cx| editor.check_disk(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self._watch = Some((watcher, task));
+    }
+
+    /// `NEVIS_SELECT=a-b` (debug builds, for screenshots): start with bytes a..b selected (the
+    /// caret at b).
+    fn with_dev_selection(mut self) -> Self {
+        if cfg!(debug_assertions)
+            && let Some((a, b)) = std::env::var("NEVIS_SELECT").ok().and_then(|v| {
+                let (a, b) = v.split_once('-')?;
+                Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+            })
+        {
+            let len = self.rope.len_bytes();
+            self.sel = a.min(b).min(len)..a.max(b).min(len);
+            self.reversed = b < a;
+            self.reveal = true;
+        }
+        self
+    }
+
+    /// Debug builds, for screenshots, once after the first paint: `NEVIS_CLICK=x,y` shift-clicks
+    /// there (window coordinates; the selection runs from the caret), then `NEVIS_TYPE=text`
+    /// types at the caret.
+    pub fn dev_input(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(debug_assertions) || std::mem::replace(&mut self.dev_input_done, true) {
+            return;
+        }
+        if let Some((x, y)) = std::env::var("NEVIS_CLICK").ok().and_then(|v| {
+            let (x, y) = v.split_once(',')?;
+            Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))
+        }) {
+            let at = self.index_at(point(px(x), px(y)));
+            self.select_to(at, cx);
+        }
+        if let Ok(text) = std::env::var("NEVIS_TYPE") {
+            for ch in text.chars() {
+                let mut buf = [0; 4];
+                self.apply(self.sel.clone(), ch.encode_utf8(&mut buf), true);
+            }
+            cx.notify();
+        }
+    }
+
+    /// The paragraph at the top of the view.
+    pub fn at_line(&self) -> usize {
+        self.top_line
+    }
+
+    pub fn cursor(&self) -> usize {
+        if self.reversed {
+            self.sel.start
+        } else {
+            self.sel.end
+        }
+    }
+
+    /// Paragraph `ix`'s text, without its '\n'.
+    pub fn line_text(&self, ix: usize) -> String {
+        let mut text = self.rope.line(ix).to_string();
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        text
+    }
+
+    fn line_start(&self, ix: usize) -> usize {
+        self.rope.line_to_byte(ix)
+    }
+
+    /// The start and end of the paragraph holding `offset`.
+    fn line_bounds(&self, offset: usize) -> (usize, usize) {
+        let ix = self.rope.byte_to_line(offset);
+        let start = self.line_start(ix);
+        (start, start + self.line_text(ix).len())
+    }
+
+    fn prev_boundary(&self, offset: usize) -> usize {
+        let (start, _) = self.line_bounds(offset);
+        if offset == start {
+            return offset.saturating_sub(1);
+        }
+        let text = self.line_text(self.rope.byte_to_line(offset));
+        let local = offset - start;
+        start
+            + text
+                .grapheme_indices(true)
+                .rev()
+                .find_map(|(i, _)| (i < local).then_some(i))
+                .unwrap_or(0)
+    }
+
+    fn next_boundary(&self, offset: usize) -> usize {
+        let (start, end) = self.line_bounds(offset);
+        if offset >= end {
+            return (offset + 1).min(self.rope.len_bytes());
+        }
+        let text = self.line_text(self.rope.byte_to_line(offset));
+        let local = offset - start;
+        start
+            + text
+                .grapheme_indices(true)
+                .find_map(|(i, _)| (i > local).then_some(i))
+                .unwrap_or(text.len())
+    }
+
+    /// Replaces `range` (bytes) with `text`, the caret after it.
+    pub fn replace(&mut self, range: Range<usize>, text: &str) {
+        let len = self.rope.len_bytes();
+        let range = range.start.min(len)..range.end.min(len).max(range.start.min(len));
+        let first = self.rope.byte_to_line(range.start);
+        let last = self.rope.byte_to_line(range.end);
+        let (from, to) = (
+            self.rope.byte_to_char(range.start),
+            self.rope.byte_to_char(range.end),
+        );
+        let start = self.rope.char_to_byte(from);
+        self.rope.remove(from..to);
+        self.rope.insert(from, text);
+        self.version += 1;
+        let edit = (from, to - from, text.chars().count());
+        if let Some(styled) = &mut self.styled {
+            styled.edited(edit.0, edit.1, edit.2);
+        }
+        if self.parsing.is_some() {
+            self.edits.push(edit);
+        }
+        let added = text.bytes().filter(|&b| b == b'\n').count();
+        self.heights
+            .splice(first..=last, std::iter::repeat_n(None, added + 1));
+        self.syntax.edited(first, last, added);
+        if self.top_line > last {
+            self.top_line = self.top_line - (last - first) + added;
+        } else if self.top_line > first {
+            self.top_line = first;
+            self.top_offset = px(0.);
+        }
+        let at = start + text.len();
+        self.sel = at..at;
+        self.reversed = false;
+        self.marked = None;
+        self.reveal = true;
+    }
+
+    /// Replaces `range` with `text` as an undo step, or as part of the last one when `single`
+    /// (one character typed or deleted by a key).
+    pub fn apply(&mut self, range: Range<usize>, text: &str, single: bool) {
+        let len = self.rope.len_bytes();
+        let range = range.start.min(len)..range.end.min(len).max(range.start.min(len));
+        let old = self.rope.byte_slice(range.clone()).to_string();
+        self.history
+            .record(range.start, old, text.to_owned(), self.sel.clone(), single);
+        self.replace(range, text);
+    }
+
+    /// A caret move: ends the undo step and, unless it is ↑ ↓, forgets the goal x.
+    fn moved(&mut self) {
+        self.history.seal();
+        if !std::mem::take(&mut self.keep_goal) {
+            self.goal_x = None;
+        }
+        self.reveal = true;
+    }
+
+    /// Puts the caret at `offset` and shows it.
+    pub fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.place(offset, false);
+        cx.notify();
+    }
+
+    /// The caret to `offset`, the selection running from its other end when `select`.
+    fn place(&mut self, offset: usize, select: bool) {
+        let offset = offset.min(self.rope.len_bytes());
+        if !select {
+            self.sel = offset..offset;
+            self.reversed = false;
+        } else {
+            if self.reversed {
+                self.sel.start = offset;
+            } else {
+                self.sel.end = offset;
+            }
+            if self.sel.end < self.sel.start {
+                self.reversed = !self.reversed;
+                self.sel = self.sel.end..self.sel.start;
+            }
+        }
+        self.moved();
+    }
+
+    fn move_or_select(&mut self, offset: usize, select: bool, cx: &mut Context<Self>) {
+        if select {
+            self.select_to(offset, cx);
+            self.own_primary(cx);
+        } else {
+            self.move_to(offset, cx);
+        }
+    }
+
+    /// The selection becomes the primary selection (middle-click pastes it), as in GTK.
+    fn own_primary(&self, cx: &mut Context<Self>) {
+        if !self.sel.is_empty() {
+            cx.write_to_primary(ClipboardItem::new_string(self.copied_text()));
+        }
+    }
+
+    fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.place(offset, true);
+        cx.notify();
+    }
+
+    fn caret_rtl(&self) -> bool {
+        let ix = self.rope.byte_to_line(self.cursor());
+        // As drawn: a code line reads left to right whatever it holds.
+        match self.shown.iter().find(|s| s.line == ix) {
+            Some(s) => bidi::first_strong_rtl(&s.view.text),
+            None => bidi::first_strong_rtl(&self.line_text(ix)),
+        }
+    }
+
+    /// The offset one visual row up (`-1`) or down (`1`) from the caret, at the goal x.
+    fn vertical(&mut self, dir: i32) -> usize {
+        let caret = self.cursor();
+        self.keep_goal = true;
+        let Some((at, line_height)) = self.caret_point(caret) else {
+            // The caret is scrolled out of view: move by paragraph.
+            let ix = self.rope.byte_to_line(caret);
+            let target = (ix as i64 + dir as i64).clamp(0, self.rope.len_lines() as i64 - 1);
+            return self.line_start(target as usize);
+        };
+        let y = if dir < 0 {
+            at.y - px(1.)
+        } else {
+            at.y + line_height + px(1.)
+        };
+        let x = *self.goal_x.get_or_insert(at.x);
+        self.index_at(point(x, y))
+    }
+
+    /// The caret's top-left corner on screen and its row's height, when it is laid out.
+    /// The find bar's matches in the paragraphs laid out, drawn under the selection.
+    fn match_quads(&self) -> Vec<PaintQuad> {
+        let mut out = Vec::new();
+        if !self.find.open {
+            return out;
+        }
+        let color = hsla(self.theme.colors.search_match);
+        let matches = &self.find.matches;
+        for s in self.shown.iter().filter(|s| !s.drawn) {
+            let end = s.start + s.len;
+            let first = matches.partition_point(|m| m.end <= s.start);
+            for m in matches[first..].iter().take_while(|m| m.start < end) {
+                let (lo, hi) = (m.start.max(s.start) - s.start, m.end.min(end) - s.start);
+                for b in s.lines.spans(s.view.to_view(lo), s.view.to_view(hi)) {
+                    out.push(fill(Bounds::new(point(self.text_left, s.top) + b.origin, b.size), color));
+                }
+            }
+        }
+        out
+    }
+
+    fn caret_point(&self, offset: usize) -> Option<(Point<Pixels>, Pixels)> {
+        let ix = self.rope.byte_to_line(offset);
+        let s = self.shown.iter().find(|s| s.line == ix && !s.drawn)?;
+        let p = s.lines.caret(s.view.to_view(offset - s.start));
+        Some((point(self.text_left + p.x, s.top + p.y), s.line_height))
+    }
+
+    /// The buffer offset under screen point `p`, from what was last laid out.
+    fn index_at(&self, p: Point<Pixels>) -> usize {
+        let (Some(first), Some(last)) = (self.shown.first(), self.shown.last()) else {
+            return 0;
+        };
+        if p.y < first.top {
+            return first.start;
+        }
+        if p.y >= last.top + last.height {
+            return last.start + last.len;
+        }
+        let s = self
+            .shown
+            .iter()
+            .find(|s| p.y < s.top + s.height)
+            .unwrap_or(last);
+        let local = point(p.x - self.text_left, p.y - s.top);
+        s.start + s.view.to_source(s.lines.index_at(local)).min(s.len)
+    }
+
+    /// Shapes paragraph `ix` at `width`, styled as Live Preview shows it now.
+    fn shape(&self, ix: usize, width: Pixels, window: &Window) -> Shaped {
+        let started = std::time::Instant::now();
+        let shaped = self.shape_inner(ix, width, window);
+        crate::bench::part(0, started);
+        shaped
+    }
+
+    fn shape_inner(&self, ix: usize, width: Pixels, window: &Window) -> Shaped {
+        let text = self.line_text(ix);
+        let first = self.rope.line_to_char(ix);
+        let row = px((self.font_size * LINE_HEIGHT).round());
+        // In a block drawn whole, its first line holds the drawing and the others nothing.
+        let block = self.styled.as_ref().and_then(|styled| {
+            let (range, block) = styled.block_at(first)?.clone();
+            let drawing = self.drawing(block, &range, width, window)?;
+            let (top, bottom) = (self.rope.char_to_line(range.start), self.rope.char_to_line(range.end));
+            Some((top == ix).then(|| {
+                let tall = drawing.size(width).height + blocks::ABOVE + blocks::BELOW;
+                // A diagram takes its own height only, as in GTK nevis (its source is often longer).
+                let written = if block == Block::Chart { px(0.) } else { row * (bottom + 1 - top) };
+                (drawing, tall.max(written))
+            }))
+        });
+        let view = match (&self.styled, &block) {
+            (_, Some(_)) => View::plain(""),
+            (Some(styled), None) => styled.view(&text, first, &|latex| self.formula_keep(latex, window)),
+            (None, None) => View::plain(&text),
+        };
+        let pictures = match (&self.styled, &block) {
+            (Some(styled), None) => self.row_pictures(styled.row_at(first).unwrap_or_default(), width),
+            _ => Vec::new(),
+        };
+        let scale = HEADING_SCALE[view.heading as usize];
+        let font_size = px(self.font_size * scale);
+        // A hidden code fence's line keeps (nearly) no height, as in GTK nevis; a drawn block's
+        // lines none (its first has the drawing's). Beside line numbers a fence keeps its height, as
+        // there: its number would sit on the next one's.
+        let line_height = if block.is_some() {
+            px(0.)
+        } else if view.fence && !self.numbered() {
+            px(1.)
+        } else {
+            px((self.font_size * scale * LINE_HEIGHT).round())
+        };
+        // The IME's text being composed is underlined.
+        let marked = self.marked.as_ref().and_then(|m| {
+            let start = self.line_start(ix);
+            (m.start >= start && m.end <= start + text.len())
+                .then(|| view.to_view(m.start - start)..view.to_view(m.end - start))
+        });
+        let runs = match self.syntax.tokens(ix) {
+            Some(tokens) => crate::syntax::runs(&view.text, tokens, marked, &self.theme),
+            None => runs_for(&view, marked, &self.theme, self.markdown),
+        };
+        let line = window
+            .text_system()
+            .shape_text(
+                view.text.clone().into(),
+                font_size,
+                &runs,
+                Some(width),
+                None,
+            )
+            .ok()
+            .and_then(|mut lines| (!lines.is_empty()).then(|| lines.remove(0)))
+            .unwrap_or_default();
+        let tallest = pictures.iter().map(|(_, s)| s.height).fold(px(0.), Pixels::max);
+        let drawn = block.is_some();
+        let (drawing, extra) = match block {
+            Some(Some((drawing, height))) => (Some(drawing), height),
+            Some(None) => (None, px(0.)),
+            None if !pictures.is_empty() => (None, tallest + blocks::ABOVE + blocks::BELOW),
+            None => (None, px(0.)),
+        };
+        let under = if self.reading.on && ix + 1 == self.rope.len_lines() {
+            self.backlinks_drawing(width, window).map_or(px(0.), |b| b.height)
+        } else {
+            px(0.)
+        };
+        Shaped {
+            view,
+            line,
+            line_height,
+            extra,
+            drawn,
+            drawing,
+            pictures,
+            under,
+        }
+    }
+
+    /// The folder the note is in (pictures and embeds are looked for beside it).
+    fn folder(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
+    }
+
+    /// The drawing of the block at character range `range`, made once; `None` while it can't be
+    /// drawn (a picture still loading, or a block that isn't valid): it shows as written then.
+    fn drawing(&self, block: Block, range: &Range<usize>, width: Pixels, window: &Window) -> Option<Rc<Drawing>> {
+        let end = range.end.min(self.rope.len_chars());
+        let source = self.rope.slice(range.start.min(end)..end).to_string();
+        let finder = blocks::Finder { find: &|target| self.find(target), picture: &|path| self.picture(path) };
+        let make = |source: &str| blocks::make(block, source, &finder, width, px(self.font_size), 0, &self.theme, window).map(Rc::new);
+        // Pictures load in the background: not kept until they have.
+        if block == Block::Image {
+            return make(&source);
+        }
+        let key = (block, source);
+        if let Some(found) = self.drawings.borrow().get(&key) {
+            return found.clone();
+        }
+        let made = make(&key.1);
+        let mut drawings = self.drawings.borrow_mut();
+        // Old versions of edited blocks pile up: start afresh now and then.
+        if drawings.len() > 1024 {
+            drawings.clear();
+        }
+        drawings.insert(key, made.clone());
+        made
+    }
+
+    /// The picture in `path` if it is loaded; else asks for it (`poll_pictures` loads it).
+    fn picture(&self, path: &Path) -> Option<Arc<gpui::RenderImage>> {
+        let mut pictures = self.pictures.borrow_mut();
+        match pictures.get(path) {
+            Some(Picture::Loaded(image)) => Some(image.clone()),
+            Some(_) => None,
+            None => {
+                pictures.insert(path.to_owned(), Picture::Loading);
+                None
+            }
+        }
+    }
+
+    /// The loaded ones of the pictures (`sources`, character ranges) in a line, sized to fit
+    /// in a row `width` wide.
+    fn row_pictures(&self, sources: &[Range<usize>], width: Pixels) -> Vec<(Arc<gpui::RenderImage>, gpui::Size<Pixels>)> {
+        let found: Vec<_> = sources
+            .iter()
+            .filter_map(|range| {
+                let end = range.end.min(self.rope.len_chars());
+                let source = self.rope.slice(range.start.min(end)..end).to_string();
+                let (path, asked) = blocks::picture_source(&source, &|target| self.find(target))?;
+                let image = self.picture(&path)?;
+                let s = image.size(0);
+                let pixels = gpui::Size { width: s.width.0 as f32, height: s.height.0 as f32 };
+                Some((image, blocks::picture_size(pixels, asked)))
+            })
+            .collect();
+        let sizes: Vec<_> = found.iter().map(|(_, s)| *s).collect();
+        found.into_iter().zip(blocks::row(&sizes, width)).map(|((image, _), s)| (image, s)).collect()
+    }
+
+    /// Pictures asked for go on loading in the background; true once one has loaded or failed
+    /// (the view is drawn again when one does).
+    fn poll_pictures(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        let mut changed = false;
+        for (path, picture) in self.pictures.get_mut().iter_mut() {
+            if !matches!(picture, Picture::Loading) {
+                continue;
+            }
+            let resource = gpui::Resource::Path(path.as_path().into());
+            match window.use_asset::<gpui::ImageAssetLoader>(&resource, cx) {
+                None => {}
+                Some(Ok(image)) => (*picture, changed) = (Picture::Loaded(image), true),
+                Some(Err(err)) => {
+                    eprintln!("nevis-gpui: picture {}: {err}", path.display());
+                    (*picture, changed) = (Picture::Failed, true);
+                }
+            }
+        }
+        changed
+    }
+
+    /// While pictures load, looks again every 50 ms: GPUI's word that one has loaded doesn't
+    /// always come (a picture asked for after the first frames, found through the vault, was
+    /// drawn only at the next key).
+    fn wait_for_pictures(&mut self, cx: &mut Context<Self>) {
+        let loading = self.pictures.get_mut().values().any(|p| matches!(p, Picture::Loading));
+        if loading && self.picture_wait.is_none() {
+            self.picture_wait = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+                // Fails only when the editor is gone.
+                this.update(cx, |editor, cx| {
+                    editor.picture_wait = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+    }
+
+    /// Drawings made again (new colours, fonts or width); pictures stay loaded.
+    fn forget_drawings(&mut self) {
+        self.drawings.get_mut().clear();
+        self.reading.forget_drawing();
+        self.formulas.get_mut().clear();
+        self.dollar_width.set(None);
+    }
+
+    /// A formula laid out at `size` (once).
+    fn formula(&self, latex: &str, size: Pixels, window: &Window) -> Rc<Formula> {
+        let key = (latex.to_owned(), f32::from(size).to_bits());
+        if let Some(found) = self.formulas.borrow().get(&key) {
+            return found.clone();
+        }
+        let made = Rc::new(Formula::new(latex, true, size, hsla(self.theme.colors.text), window));
+        let mut formulas = self.formulas.borrow_mut();
+        if formulas.len() > 1024 {
+            formulas.clear();
+        }
+        formulas.insert(key, made.clone());
+        made
+    }
+
+    /// How many characters of a formula's source (from its "$") stay to draw it over: as many as
+    /// it is wide, as GTK nevis's `squeeze_formulas`.
+    fn formula_keep(&self, latex: &str, window: &Window) -> usize {
+        let size = px(self.font_size);
+        let dollar = self.dollar_width.get().unwrap_or_else(|| {
+            let font = fonts::font(self.theme.body.clone(), FontWeight::NORMAL);
+            let run = TextRun { len: 1, font, color: hsla(self.theme.colors.text), background_color: None, underline: None, strikethrough: None };
+            let width = window.text_system().shape_line("$".into(), size, &[run], None).width.max(px(1.));
+            self.dollar_width.set(Some(width));
+            width
+        });
+        let wide = self.formula(latex, size, window).size().width + px(2.);
+        (wide / dollar).ceil().max(1.) as usize
+    }
+
+    /// Paragraph `ix`'s height (cached until its text or styling changes).
+    fn height(&mut self, ix: usize, width: Pixels, window: &Window) -> Pixels {
+        if let Some(h) = self.heights[ix] {
+            return h;
+        }
+        let h = self.shape(ix, width, window).height();
+        self.heights[ix] = Some(h);
+        h
+    }
+
+    /// The first and last lines of the selection (or the caret's line): those being edited.
+    fn editing_lines(&self) -> std::ops::RangeInclusive<usize> {
+        if self.reading.on {
+            return blocks::NOWHERE;
+        }
+        self.rope.byte_to_line(self.sel.start)..=self.rope.byte_to_line(self.sel.end)
+    }
+
+    /// Brings Markdown's styling up to the text and the lines being edited: parsed again after
+    /// an edit (at once, or in the background for a large note), the markup hidden again when
+    /// other lines are edited. While a selection is dragged or text composed, what is hidden
+    /// stays (as in GTK nevis: text moving under the pointer would be a mess).
+    fn restyle(&mut self, cx: &mut Context<Self>) {
+        if !self.markdown {
+            self.styled = None;
+            return;
+        }
+        let editing = self.editing_lines();
+        let current = self.styled.as_ref().is_some_and(|s| s.version == self.version);
+        if !current {
+            if self.parsing.is_some() {
+                return;
+            }
+            let text = self.rope.to_string();
+            let (live, version) = (self.hides(), self.version);
+            if text.len() <= STYLED_AT_ONCE {
+                self.styled = Some(Styling::parse(text, editing, live, version));
+                self.heights.fill(None);
+                return;
+            }
+            self.edits.clear();
+            self.parsing = Some(cx.spawn(async move |this, cx| {
+                let styled = cx
+                    .background_spawn(async move { Styling::parse(text, editing, live, version) })
+                    .await;
+                // Fails only when the editor is gone, and its text with it.
+                this.update(cx, |editor, cx| {
+                    let mut styled = styled;
+                    for (at, removed, added) in editor.edits.drain(..) {
+                        styled.edited(at, removed, added);
+                    }
+                    editor.styled = Some(styled);
+                    editor.parsing = None;
+                    editor.heights.fill(None);
+                    cx.notify();
+                })
+                .ok();
+            }));
+            return;
+        }
+        if self.selecting || self.marked.is_some() {
+            return;
+        }
+        if let Some(styled) = &mut self.styled
+            && styled.editing != editing
+        {
+            styled.rehide(editing);
+            self.heights.fill(None);
+        }
+    }
+
+    /// Moves the scroll anchor so `offset` is a distance into paragraph `ix`, `0 <= offset <
+    /// height`, without passing the first paragraph or the last one's top.
+    fn normalize(&mut self, width: Pixels, window: &Window) {
+        let last = self.rope.len_lines() - 1;
+        while self.top_offset < px(0.) && self.top_line > 0 {
+            self.top_line -= 1;
+            let h = self.height(self.top_line, width, window);
+            self.top_offset += h;
+        }
+        if self.top_offset < px(0.) {
+            self.top_offset = px(0.);
+        }
+        while self.top_line < last {
+            let h = self.height(self.top_line, width, window);
+            if self.top_offset < h {
+                break;
+            }
+            self.top_offset -= h;
+            self.top_line += 1;
+        }
+        if self.top_line == last {
+            let h = self.height(last, width, window);
+            self.top_offset = self.top_offset.min((h - px(1.)).max(px(0.)));
+        }
+    }
+
+    /// Lays out the paragraphs in view inside `bounds`; returns what to paint.
+    fn layout(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Painted {
+        if let Some(bench) = self.bench.as_mut() {
+            bench.layout_started = Some(std::time::Instant::now());
+        }
+        let numbers_family = if self.markdown {
+            self.theme.body.clone()
+        } else {
+            self.theme.mono.clone()
+        };
+        let numbers_width = if self.numbered() {
+            gutter::width(self.rope.len_lines(), &numbers_family, px(self.font_size), window)
+        } else {
+            px(0.)
+        };
+        // Centred text keeps to 60 ems of the text size, as GTK nevis's `side_margin`.
+        let side = if self.centered {
+            ((bounds.size.width - numbers_width - px(self.font_size * 60.)) / 2.).max(PAD)
+        } else {
+            PAD
+        };
+        let width = (bounds.size.width - side * 2. - numbers_width).max(px(80.));
+        if width != self.heights_width {
+            self.heights.iter_mut().for_each(|h| *h = None);
+            self.heights_width = width;
+            self.forget_drawings();
+        }
+        self.text_left = bounds.left() + side + numbers_width;
+        let caret = self.cursor();
+        let caret_line = self.rope.byte_to_line(caret);
+        self.restyle(cx);
+        let view_top = bounds.top() + PAD;
+        let view_height = bounds.size.height - PAD;
+        self.view_height = view_height;
+        self.top_offset += std::mem::take(&mut self.pending_scroll);
+        self.normalize(width, window);
+
+        if std::mem::take(&mut self.reveal) {
+            let shaped = self.shape(caret_line, width, window);
+            let start = self.line_start(caret_line);
+            let lines = Lines::new(
+                &shaped.view.text,
+                [&**shaped.line],
+                width,
+                shaped.line_height,
+            );
+            let row_top = lines.caret(shaped.view.to_view(caret - start)).y;
+            let row_bottom = row_top + shaped.line_height;
+            if caret_line < self.top_line
+                || (caret_line == self.top_line && row_top < self.top_offset)
+            {
+                self.top_line = caret_line;
+                self.top_offset = row_top;
+            } else {
+                // From the view's top down to the caret paragraph, or past the view's bottom.
+                let mut y = -self.top_offset;
+                let mut ix = self.top_line;
+                while ix < caret_line && y < view_height {
+                    y += self.height(ix, width, window);
+                    ix += 1;
+                }
+                if ix == caret_line && y + row_bottom <= view_height {
+                    // In view already.
+                } else if ix == caret_line {
+                    self.top_offset += y + row_bottom - view_height;
+                } else {
+                    self.top_line = caret_line;
+                    self.top_offset = row_bottom - view_height;
+                }
+            }
+            self.normalize(width, window);
+        }
+
+        // One paragraph above the view and one below it are laid out too.
+        let n = self.rope.len_lines();
+        let mut ix = self.top_line.saturating_sub(1);
+        let mut y = view_top - self.top_offset;
+        if ix < self.top_line {
+            y -= self.height(ix, width, window);
+        }
+        let bottom = bounds.bottom();
+        let mut shown = Vec::new();
+        let mut paint = Vec::new();
+        let mut backgrounds = Vec::new();
+        let mut over = Vec::new();
+        let mut tasks = Vec::new();
+        let mut below = 0;
+        while ix < n && below < 2 {
+            let shaped = self.shape(ix, width, window);
+            let height = shaped.height();
+            self.heights[ix] = Some(height);
+            if let Some(drawing) = &shaped.drawing {
+                let tall = drawing.size(width).height;
+                let top = (y + (height - tall) / 2.).round();
+                over.push(Paint::Drawing(drawing.clone(), point(self.text_left, top), width));
+            }
+            let text_bottom = y + height - shaped.extra;
+            let mut x = self.text_left;
+            for (image, s) in &shaped.pictures {
+                let at = point(x.round(), text_bottom + blocks::ABOVE);
+                over.push(Paint::Picture(image.clone(), Bounds::new(at, *s)));
+                x += s.width + blocks::PICTURE_GAP;
+            }
+            let started = std::time::Instant::now();
+            let lines = Lines::new(
+                &shaped.view.text,
+                [&**shaped.line],
+                width,
+                shaped.line_height,
+            );
+            crate::bench::part(1, started);
+            if self.styled.is_some() {
+                backgrounds.extend(chips(&shaped.view, &lines, point(self.text_left, y), &self.theme));
+            }
+            if !shaped.drawn {
+                let scale = HEADING_SCALE[shaped.view.heading as usize];
+                let para = blocks::Para {
+                    view: &shaped.view,
+                    lines: &lines,
+                    origin: point(self.text_left, y),
+                    width,
+                    font_size: px(self.font_size * scale),
+                };
+                let (marks, boxes) = self.marks(ix, &para, window);
+                over.extend(marks);
+                tasks.extend(boxes);
+            }
+            let align = lines.paras.first().map_or(TextAlign::Left, |p| p.align);
+            let start = self.line_start(ix);
+            paint.push((
+                shaped.line,
+                point(self.text_left, y),
+                align,
+                shaped.line_height,
+            ));
+            shown.push(Shown {
+                line: ix,
+                start,
+                len: self.line_text(ix).len(),
+                top: y,
+                height,
+                line_height: shaped.line_height,
+                view: shaped.view,
+                lines,
+                drawn: shaped.drawn,
+            });
+            y += height;
+            if y >= bottom {
+                below += 1;
+            }
+            ix += 1;
+        }
+        self.shown = shown;
+        self.check_spelling(cx);
+        self.tasks = tasks;
+        let behind = self.panels(bounds, width);
+        if self.poll_pictures(window, cx) {
+            // Embedded notes with pictures in them are drawn again with them.
+            self.drawings.get_mut().retain(|(block, _), _| *block != Block::Embed);
+            self.heights.fill(None);
+            cx.notify();
+        }
+        self.wait_for_pictures(cx);
+        self.look_up(cx);
+        self.under_note(width, &mut over, window, cx);
+        if let Some(last) = self.shown.last() {
+            self.highlight_to(last.line, cx);
+        }
+        let numbers = if self.numbered() {
+            self.shown
+                .iter()
+                // A drawn block's lines have no height: no numbers for them.
+                .filter(|s| !s.drawn)
+                .map(|s| {
+                    let (line, at) = gutter::number(
+                        s.line,
+                        s.line == caret_line,
+                        self.text_left,
+                        s.top,
+                        (&numbers_family, px(self.font_size)),
+                        &self.theme,
+                        window,
+                    );
+                    (line, at, s.line_height)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Page Up/Down: the caret goes where the page has scrolled to (its paragraph shows its
+        // markup from the next frame on).
+        if let Some((at, select, down)) = self.page_caret.take() {
+            let before = self.cursor();
+            let mut to = self.index_at(at);
+            if to == before {
+                to = if down { self.rope.len_bytes() } else { 0 };
+            }
+            self.keep_goal = true;
+            self.place(to, select);
+            self.reveal = false;
+            cx.notify();
+        }
+        let caret = self.cursor();
+
+        let selection_color = hsla(self.theme.colors.selection);
+        let mut selection = self.match_quads();
+        for s in self.shown.iter().filter(|s| !s.drawn) {
+            let (lo, hi) = (
+                self.sel.start.max(s.start),
+                self.sel.end.min(s.start + s.len),
+            );
+            if lo >= hi {
+                continue;
+            }
+            let (lo, hi) = (s.view.to_view(lo - s.start), s.view.to_view(hi - s.start));
+            for b in s.lines.spans(lo, hi) {
+                selection.push(fill(
+                    Bounds::new(point(self.text_left, s.top) + b.origin, b.size),
+                    selection_color,
+                ));
+            }
+        }
+        let cursor = (self.sel.is_empty() && !self.reading.on)
+            .then(|| self.caret_point(caret))
+            .flatten()
+            .map(|(at, h)| {
+                // On the side the text runs to, so it never hides a thin letter (an alef at the
+                // end of a Persian paragraph).
+                let x = if self.caret_rtl() { at.x - px(2.) } else { at.x };
+                fill(Bounds::new(point(x, at.y), size(px(2.), h)), hsla(self.theme.colors.accent))
+            });
+        Painted {
+            lines: paint,
+            behind,
+            chips: backgrounds,
+            squiggles: self.squiggles(),
+            numbers,
+            selection,
+            over,
+            cursor,
+        }
+    }
+
+    /// The marks over paragraph `ix` (laid out as `para`), and its checkboxes' squares with
+    /// their "[ ]"s' bytes.
+    fn marks(&self, ix: usize, para: &blocks::Para, window: &Window) -> (Vec<Paint>, blocks::Tasks) {
+        let Some(styled) = &self.styled else {
+            return (Vec::new(), Vec::new());
+        };
+        let start = self.line_start(ix);
+        let first = self.rope.line_to_char(ix);
+        let last = first + self.line_text(ix).chars().count();
+        let mut found: Vec<(Range<usize>, &Mark)> = Vec::new();
+        let mut sources = Vec::new();
+        for (range, mark) in styled.marks_in(first..last) {
+            if range.start < first || range.end > last {
+                continue;
+            }
+            let (a, b) = (self.rope.char_to_byte(range.start), self.rope.char_to_byte(range.end));
+            if matches!(mark, Mark::Task(_)) {
+                sources.push(a..b);
+            }
+            // A formula's drawing covers what is kept of its source, the rest being hidden.
+            found.push((para.view.to_view(a - start)..para.view.to_view(b - start), mark));
+        }
+        let (paints, squares) = blocks::marks(para, &found, &self.theme, &|latex, size| self.formula(latex, size, window), window);
+        (paints, squares.into_iter().zip(sources).collect())
+    }
+
+    /// The panels behind the blocks in view (`bounds`, its text column `width` wide): a panel
+    /// running on above or below the paragraphs laid out reaches past the view.
+    fn panels(&self, bounds: Bounds<Pixels>, width: Pixels) -> Vec<Paint> {
+        let (Some(styled), Some(top), Some(bottom)) = (&self.styled, self.shown.first(), self.shown.last()) else {
+            return Vec::new();
+        };
+        let chars = self.rope.len_chars();
+        let first = self.rope.line_to_char(top.line);
+        let last = self.rope.line_to_char(bottom.line) + self.line_text(bottom.line).chars().count();
+        let mut out = Vec::new();
+        for (range, look) in styled.panels.iter().take_while(|(r, _)| r.start <= last) {
+            if range.end < first || range.end > chars {
+                continue;
+            }
+            let (a, b) = (self.rope.char_to_line(range.start), self.rope.char_to_line(range.end));
+            let shown = |line: usize| self.shown.iter().find(|s| s.line == line);
+            // A code block drawn whole (a Mermaid diagram) has no box behind it, as in GTK nevis.
+            if matches!(look, crate::markdown::Panel::Code) && self.shown.iter().any(|s| s.drawn && (a..=b).contains(&s.line)) {
+                continue;
+            }
+            let y0 = shown(a).map_or(bounds.top() - px(100.), |s| s.top);
+            let y1 = shown(b).map_or(bounds.bottom() + px(100.), |s| s.top + s.height);
+            // Its direction: its first strong letter's, as Pango's base direction.
+            let rtl = self.rope.slice(range.clone()).chunks().find_map(|c| c.chars().find_map(bidi::strong_dir)) == Some(true);
+            out.push(Paint::Quad(blocks::panel(*look, rtl, y0, y1, self.text_left, width, &self.theme)));
+        }
+        out
+    }
+
+    /// Ticks a task's box or empties it (`task`: its "[ ]"'s bytes), as one undo step, the
+    /// caret staying where it is.
+    fn toggle_task(&mut self, task: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mark) = self.rope.byte_slice(task.start + 1..task.end).chars().next() else {
+            return;
+        };
+        let (range, text) = blocks::tick(mark, task.start + 1);
+        let (sel, reversed) = (self.sel.clone(), self.reversed);
+        self.history.seal();
+        self.apply(range.clone(), text, false);
+        self.history.seal();
+        let moved = |p: usize| if p >= range.end { p + text.len() - range.len() } else { p };
+        self.sel = moved(sel.start)..moved(sel.end);
+        self.reversed = reversed;
+        self.reveal = false;
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    /// Lines `changed` got new colours: redrawn if they are in view.
+    pub fn highlighted(&mut self, changed: Range<usize>, cx: &mut Context<Self>) {
+        if changed.is_empty() {
+            return;
+        }
+        // Bold or italic may wrap differently.
+        if let Some(heights) = self.heights.get_mut(changed.clone()) {
+            heights.fill(None);
+        }
+        let in_view = self.shown.first().zip(self.shown.last()).is_some_and(|(first, last)| {
+            changed.start <= last.line && changed.end > first.line
+        });
+        if in_view {
+            cx.notify();
+        }
+    }
+
+    fn toggle_line_numbers(&mut self, _: &ToggleLineNumbers, _: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.line_numbers;
+        // Every editor follows, this one included (`follow_settings`).
+        crate::prefs::change(|s| s.line_numbers = on, cx);
+    }
+
+    /// The settings changed (in Settings, or a shortcut in any window): this note follows.
+    fn follow_settings(&mut self, cx: &mut Context<Self>) {
+        let now = cx.global::<crate::prefs::Current>().0;
+        let font_size = now.text_size as f32 * 4. / 3.;
+        if font_size != self.font_size || now.centered != self.centered {
+            self.font_size = font_size;
+            self.centered = now.centered;
+            self.heights.fill(None);
+        }
+        if now.live_preview != self.live {
+            self.live = now.live_preview;
+            // Styled again with the markup hidden, or shown.
+            self.styled = None;
+            self.parsing = None;
+            self.edits.clear();
+            self.heights.fill(None);
+        }
+        if now.line_numbers != self.line_numbers {
+            self.line_numbers = now.line_numbers;
+            // Fence lines keep their height beside numbers, and lose it without.
+            self.heights.fill(None);
+        }
+        if now.spell_check != self.spell.on {
+            self.spell.follow(now.spell_check);
+        }
+        if !now.autosave {
+            self.autosave_due = None;
+        }
+        cx.notify();
+    }
+
+    /// With autosave on, saves a file a second after its text last changed (as GTK nevis). New
+    /// notes are left alone: they ask for a name first.
+    fn queue_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self.history.is_modified() && !self.path.as_os_str().is_empty() && nevis_core::settings::get().autosave;
+        if !wanted {
+            self.autosave_due = None;
+            return;
+        }
+        if self.autosave_due.as_ref().is_some_and(|(version, _)| *version == self.version) {
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+            // Kept as done for this version: a save that fails is not tried again until the
+            // text changes.
+            this.update_in(cx, |editor, window, cx| {
+                if editor.is_modified() && !editor.asking {
+                    editor.write(false, window, cx);
+                }
+            })
+            .ok();
+        });
+        self.autosave_due = Some((self.version, task));
+    }
+
+    fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let dy = e.delta.pixel_delta(px(self.font_size * LINE_HEIGHT)).y;
+        self.pending_scroll -= dy;
+        cx.notify();
+    }
+
+    /// The file's name; for a note not saved yet, its first line (`names::of_text`).
+    pub fn display_name(&self) -> String {
+        if self.path.as_os_str().is_empty() {
+            let head = self.rope.line_to_byte(self.rope.len_lines().min(6));
+            return nevis_core::names::of_text(&self.rope.byte_slice(..head).to_string());
+        }
+        self.path
+            .file_name()
+            .map_or_else(|| self.path.display().to_string(), |n| n.to_string_lossy().into_owned())
+    }
+
+    /// "● notes.md (new file)": the name, whether it has unsaved changes, and any note.
+    pub fn title(&self) -> String {
+        format!(
+            "{}{}{}",
+            if self.history.is_modified() { "● " } else { "" },
+            self.display_name(),
+            self.note.map(|n| format!(" ({n})")).unwrap_or_default()
+        )
+    }
+
+    /// The file shown; `None` for a note not saved yet.
+    pub fn path(&self) -> Option<&std::path::Path> {
+        Some(self.path.as_path()).filter(|p| !p.as_os_str().is_empty())
+    }
+
+    /// The text differs from the file's (or a new note has text).
+    pub fn is_modified(&self) -> bool {
+        self.history.is_modified()
+    }
+
+    /// Counted up by every change of the text.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The file as last loaded or saved (`None`: not on disk yet).
+    pub fn disk(&self) -> Option<Stamp> {
+        self.disk
+    }
+
+    /// Text that isn't the file's (a draft brought back): unsaved until saved.
+    pub fn set_unsaved(&mut self) {
+        self.history.forget_saved();
+    }
+
+    /// The caret's line and column (in characters), as GTK nevis keeps them.
+    pub fn caret_place(&self) -> (u32, u32) {
+        let caret = self.cursor();
+        let line = self.rope.byte_to_line(caret);
+        let column = self.rope.byte_to_char(caret) - self.rope.line_to_char(line);
+        (line as u32, column as u32)
+    }
+
+    /// The caret to `line`, `column` (clamped to the note), and shown.
+    pub fn go_to_place(&mut self, line: u32, column: u32, cx: &mut Context<Self>) {
+        let line = (line as usize).min(self.rope.len_lines() - 1);
+        let (start, end) = self.line_bounds(self.line_start(line));
+        let chars = self.rope.byte_to_char(start) + column as usize;
+        let at = self.rope.char_to_byte(chars.min(self.rope.byte_to_char(end)));
+        self.move_to(at, cx);
+    }
+
+    /// As `go_to_place`, that line at the top of the view: pictures above it, sized only once
+    /// loaded, can't push it out of view.
+    pub fn go_to_place_on_top(&mut self, line: u32, column: u32, cx: &mut Context<Self>) {
+        self.go_to_place(line, column, cx);
+        (self.top_line, self.top_offset) = (self.rope.byte_to_line(self.cursor()), px(0.));
+    }
+
+    /// Asks `(message, detail)` with `answers` (in the window), then runs `then` with the one
+    /// picked.
+    fn ask(
+        &mut self,
+        level: PromptLevel,
+        (message, detail): (&str, &str),
+        answers: &[&str],
+        then: impl FnOnce(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.asking = true;
+        let answer = window.prompt(level, message, Some(detail), answers, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let choice = answer.await.ok();
+            let done = this.update_in(cx, |editor, window, cx| {
+                editor.asking = false;
+                window.focus(&editor.focus, cx);
+                if let Some(choice) = choice {
+                    then(editor, choice, window, cx);
+                }
+            });
+            if let Err(err) = done {
+                eprintln!("nevis-gpui: no editor for the answer: {err}");
+            }
+        })
+        .detach();
+    }
+
+    fn alert(&mut self, message: &str, detail: &str, window: &mut Window, cx: &mut Context<Self>) {
+        eprintln!("nevis-gpui: {message}: {detail}");
+        self.ask(PromptLevel::Critical, (message, detail), &["OK"], |_, _, _, _| {}, window, cx);
+    }
+
+    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading.mirror {
+            return cx.emit(Event::Save);
+        }
+        self.write(false, window, cx);
+    }
+
+    /// Saves to the file; true if saved. Asks first if another program changed the file since
+    /// it was loaded or saved (unless `overwrite`); a failed save is shown, and keeps the text.
+    /// shortcut: written on the UI thread (a 1 MB note takes a few ms with the flush); move it
+    /// to the background if slow disks make typing stutter.
+    fn write(&mut self, overwrite: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.asking {
+            return false;
+        }
+        if self.path.as_os_str().is_empty() {
+            self.save_as(&SaveAs, window, cx);
+            return false;
+        }
+        if !overwrite && file::compare(self.disk, file::stamp(&self.path)) == Disk::Changed {
+            self.ask(
+                PromptLevel::Warning,
+                (
+                    "The file changed on disk",
+                    "Saving will overwrite the changes made outside nevis.",
+                ),
+                &["Cancel", "Overwrite"],
+                |editor, choice, window, cx| {
+                    if choice == 1 {
+                        editor.write(true, window, cx);
+                    }
+                },
+                window,
+                cx,
+            );
+            return false;
+        }
+        let path = self.path.clone();
+        let Some(stamp) = self.save_to(&path, window, cx) else { return false };
+        self.disk = stamp;
+        self.saved(cx);
+        true
+    }
+
+    /// Writes the text to `path`: its new stamp, or `None` once the user is told why not.
+    fn save_to(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> Option<Option<Stamp>> {
+        match file::save(path, &self.rope) {
+            Ok(stamp) => Some(stamp),
+            Err(err) => {
+                // The reason first: a narrow box cuts the rest.
+                let detail = format!("{err}. Your text is still here, not saved. ({})", path.display());
+                self.alert("Could not save the file", &detail, window, cx);
+                None
+            }
+        }
+    }
+
+    /// The text is in its file now.
+    fn saved(&mut self, cx: &mut Context<Self>) {
+        self.history.mark_saved();
+        self.kept_mine = false;
+        self.note = None;
+        cx.notify();
+    }
+
+    fn save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
+        // The rendered half of a side-by-side view: the source is saved under a new name.
+        if self.reading.mirror {
+            return;
+        }
+        let target = file::target(&self.path);
+        let dir = target
+            .parent()
+            .filter(|d| d.is_dir())
+            .map_or_else(|| PathBuf::from("."), |d| d.to_owned());
+        let picked = cx.prompt_for_new_path(&dir, Some(&self.display_name()));
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = match picked.await {
+                Ok(Ok(Some(path))) => Ok(path),
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(err)) => Err(err.to_string()),
+            };
+            let done = this.update_in(cx, |editor, window, cx| match picked {
+                Ok(path) => {
+                    // The dialog already asked before replacing a file. Written first: if that
+                    // fails, the tab stays on its old file and no attachment moves.
+                    if editor.save_to(&path, window, cx).is_none() {
+                        return;
+                    }
+                    let first = editor.path.as_os_str().is_empty();
+                    editor.moved_to(path, window, cx);
+                    editor.saved(cx);
+                    if first {
+                        // Pasted images move beside the note now it has a folder; their links
+                        // follow, saved again.
+                        editor.settle_attachments(window, cx);
+                        if editor.is_modified() {
+                            editor.write(true, window, cx);
+                        }
+                    }
+                }
+                Err(err) => editor.alert("No file dialog", &err, window, cx),
+            });
+            if let Err(err) = done {
+                eprintln!("nevis-gpui: no editor for the new name: {err}");
+            }
+        })
+        .detach();
+    }
+
+    /// The file was renamed or moved to `path` (from the sidebar): the tab follows it, unsaved
+    /// changes kept.
+    pub fn moved_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.markdown = is_markdown(&path);
+        self.heights.fill(None);
+        self.syntax = Highlights::new(&path, self.rope.len_lines(), self.markdown);
+        self.path = path;
+        self.disk = file::stamp(&self.path);
+        self.watch(window, cx);
+        cx.notify();
+    }
+
+    /// Saves now (Save as for a new note); true if saved.
+    pub fn save_now(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.write(false, window, cx)
+    }
+
+    /// Before the tab closes: true if it may close now; otherwise asks about the unsaved
+    /// changes and sends `Event::Close` once they are saved or let go.
+    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.unless_unsaved(|_, _, cx| cx.emit(Event::Close), window, cx)
+    }
+
+    /// True if nothing is unsaved; otherwise asks to save, and runs `then` once the changes are
+    /// saved or let go.
+    fn unless_unsaved(
+        &mut self,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.history.is_modified() {
+            return true;
+        }
+        if self.asking {
+            return false;
+        }
+        let message = format!("Save changes to “{}”?", self.display_name());
+        self.ask(
+            PromptLevel::Warning,
+            (&message, "Your changes will be lost if you don't save them."),
+            &["Cancel", "Don't Save", "Save"],
+            move |editor, choice, window, cx| match choice {
+                1 => then(editor, window, cx),
+                2 if editor.write(false, window, cx) => then(editor, window, cx),
+                _ => {}
+            },
+            window,
+            cx,
+        );
+        false
+    }
+
+    /// The character at screen point `p` if a click there follows a link, as in GTK nevis: in
+    /// Live Preview on a line not being edited, or anywhere with `ctrl`. Its buffer offset.
+    fn followable_at(&self, p: Point<Pixels>, ctrl: bool) -> Option<usize> {
+        let styled = self.styled.as_ref()?;
+        let at = self.index_at(p);
+        let line = self.rope.byte_to_line(at);
+        // Past a line's end isn't on it.
+        if at == self.line_bounds(at).1 || !(ctrl || (self.hides() && !self.editing_lines().contains(&line))) {
+            return None;
+        }
+        styled
+            .span_at(&[Kind::LinkText, Kind::Url, Kind::Tag], self.rope.byte_to_char(at))
+            .map(|_| at)
+    }
+
+    /// Follows the link at byte `at`: web addresses in the browser, a heading of this note
+    /// there, other notes and files through the window (a new tab with `new_tab`: Ctrl+click);
+    /// a #tag there is searched for in the folder.
+    fn follow(&mut self, at: usize, new_tab: bool, cx: &mut Context<Self>) {
+        let tag = self.styled.as_ref().and_then(|s| s.span_at(&[Kind::Tag], self.rope.byte_to_char(at)));
+        if let Some(tag) = tag {
+            let (start, end) = (self.rope.char_to_byte(tag.start), self.rope.char_to_byte(tag.end));
+            return cx.emit(Event::Tag(self.rope.byte_slice(start..end).to_string()));
+        }
+        let Some(url) = links::at(&self.rope.to_string(), at) else {
+            return;
+        };
+        if links::has_scheme(&url) {
+            return cx.open_url(&url);
+        }
+        let target = links::split(&url);
+        if target.path.is_empty() {
+            if let Some(heading) = target.heading {
+                self.jump_to_heading(&heading, cx);
+            }
+            return;
+        }
+        cx.emit(Event::Link { target: target.path, heading: target.heading, new_tab });
+    }
+
+    /// Selects bytes `in_line` of `line` (a search hit), that line shown.
+    pub fn select_on_line(&mut self, line: usize, in_line: Range<usize>, cx: &mut Context<Self>) {
+        let line = line.min(self.rope.len_lines() - 1);
+        let (start, end) = self.line_bounds(self.line_start(line));
+        let rope = &self.rope;
+        let clamp = |at: usize| rope.char_to_byte(rope.byte_to_char((start + at).min(end)));
+        let (from, to) = (clamp(in_line.start), clamp(in_line.end));
+        self.move_to(from, cx);
+        self.place(to, true);
+    }
+
+    /// Shows `path` in this editor instead (a new note if it isn't there yet), at `heading`.
+    pub fn open(&mut self, path: PathBuf, heading: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let disk = file::stamp(&path);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => {
+                let detail = format!("{err} ({})", path.display());
+                return self.alert("Could not open the note", &detail, window, cx);
+            }
+        };
+        // Before `reload`: it picks the language from them.
+        self.markdown = is_markdown(&path);
+        self.path = path;
+        self.reload(&text, disk, window, cx);
+        self.reading_reset(&text);
+        self.note = disk.is_none().then_some("new file");
+        self.sel = 0..0;
+        (self.top_line, self.top_offset) = (0, px(0.));
+        self.hand = false;
+        self.watch(window, cx);
+        if let Some(heading) = heading {
+            self.jump_to_heading(&heading, cx);
+        }
+    }
+
+    /// The caret to the heading a `#heading` link names, that heading at the top of the view.
+    /// shortcut: not `#^block` ids yet (GTK nevis follows them too).
+    pub fn jump_to_heading(&mut self, target: &str, cx: &mut Context<Self>) {
+        let headings = nevis_core::outline::headings(&self.rope.to_string());
+        if let Some(heading) = headings.iter().find(|h| nevis_core::anchors::points_at(target, &h.text)) {
+            self.go_to_heading_line(heading.line, cx);
+        }
+    }
+
+    /// The caret to the start of the heading on `line`, that line at the top of the view.
+    pub fn go_to_heading_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        (self.top_line, self.top_offset) = (line, px(0.));
+        self.move_to(self.line_start(line), cx);
+    }
+
+    /// Another program may have written or deleted the file: as GTK nevis, a note with no
+    /// unsaved changes reloads, one with changes asks (once, until the next save).
+    fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking {
+            return;
+        }
+        let now = file::stamp(&self.path);
+        match file::compare(self.disk, now) {
+            Disk::Same => {}
+            Disk::Deleted => {
+                self.note = Some("deleted on disk");
+                cx.notify();
+            }
+            Disk::Changed => {
+                let text = match std::fs::read_to_string(&self.path) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        eprintln!("nevis-gpui: {}: {err}", self.path.display());
+                        self.note = Some("changed on disk, unreadable");
+                        cx.notify();
+                        return;
+                    }
+                };
+                if self.rope == text.as_str() {
+                    // Touched, or written with the same text.
+                    self.disk = now;
+                    self.note = None;
+                    cx.notify();
+                } else if !self.history.is_modified() {
+                    self.reload(&text, now, window, cx);
+                } else if !self.kept_mine {
+                    let message = format!("“{}” changed on disk", self.display_name());
+                    self.ask(
+                        PromptLevel::Warning,
+                        (
+                            &message,
+                            "Reload it and lose your unsaved changes here, or keep your version?",
+                        ),
+                        // Keep Mine last: Enter (and Esc) keep the unsaved changes.
+                        &["Reload", "Keep Mine"],
+                        move |editor, choice, window, cx| {
+                            if choice == 0 {
+                                // As it is now, which may be newer than when asked.
+                                let now = file::stamp(&editor.path);
+                                match std::fs::read_to_string(&editor.path) {
+                                    Ok(text) => editor.reload(&text, now, window, cx),
+                                    Err(err) => {
+                                        let detail = format!("{}: {err}", editor.path.display());
+                                        editor.alert("Could not reload the file", &detail, window, cx);
+                                    }
+                                }
+                            } else {
+                                // Their version seen and turned down: saves write over it
+                                // without asking again.
+                                editor.kept_mine = true;
+                                editor.disk = now;
+                            }
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    /// The text replaced by the file's (as GTK nevis: a fresh undo history), the caret and the
+    /// scroll kept about where they were.
+    fn reload(&mut self, text: &str, stamp: Option<Stamp>, window: &mut Window, cx: &mut Context<Self>) {
+        let caret = self.cursor();
+        self.rope = Rope::from_str(text);
+        self.version += 1;
+        self.styled = None;
+        self.parsing = None;
+        let lines = self.rope.len_lines();
+        self.heights = vec![None; lines];
+        self.syntax = Highlights::new(&self.path, lines, self.markdown);
+        self.top_line = self.top_line.min(lines - 1);
+        let caret = self.rope.char_to_byte(self.rope.byte_to_char(caret.min(self.rope.len_bytes())));
+        self.sel = caret..caret;
+        self.reversed = false;
+        self.marked = None;
+        self.compose = None;
+        self.history = History::new();
+        self.disk = stamp;
+        self.kept_mine = false;
+        self.note = None;
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+        let forward = self.caret_rtl();
+        self.step(forward, cx);
+    }
+
+    fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+        let forward = !self.caret_rtl();
+        self.step(forward, cx);
+    }
+
+    /// Moves the caret one character forward (in reading order) or back, or to the
+    /// selection's edge.
+    fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let to = match (self.sel.is_empty(), forward) {
+            (true, true) => self.next_boundary(self.cursor()),
+            (true, false) => self.prev_boundary(self.cursor()),
+            (false, true) => self.sel.end,
+            (false, false) => self.sel.start,
+        };
+        self.move_to(to, cx);
+    }
+
+    fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let to = if self.caret_rtl() {
+            self.next_boundary(self.cursor())
+        } else {
+            self.prev_boundary(self.cursor())
+        };
+        self.move_or_select(to, true, cx);
+    }
+
+    fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        let to = if self.caret_rtl() {
+            self.prev_boundary(self.cursor())
+        } else {
+            self.next_boundary(self.cursor())
+        };
+        self.move_or_select(to, true, cx);
+    }
+
+    fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.read_scroll(-1., cx) {
+            return;
+        }
+        let to = self.vertical(-1);
+        self.move_to(to, cx);
+    }
+
+    fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.read_scroll(1., cx) {
+            return;
+        }
+        let to = self.vertical(1);
+        self.move_to(to, cx);
+    }
+
+    fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        let to = self.vertical(-1);
+        self.move_or_select(to, true, cx);
+    }
+
+    fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        let to = self.vertical(1);
+        self.move_or_select(to, true, cx);
+    }
+
+    /// The end of the next word (`forward`, in reading order) or the start of the one before,
+    /// from `at`; across paragraph ends.
+    fn word_from(&self, at: usize, forward: bool) -> usize {
+        let ix = self.rope.byte_to_line(at);
+        let (start, end) = self.line_bounds(at);
+        if forward {
+            if at >= end {
+                if ix + 1 >= self.rope.len_lines() {
+                    return at;
+                }
+                return self.line_start(ix + 1) + words::next_end(&self.line_text(ix + 1), 0);
+            }
+            start + words::next_end(&self.line_text(ix), at - start)
+        } else {
+            if at <= start {
+                if ix == 0 {
+                    return 0;
+                }
+                let text = self.line_text(ix - 1);
+                return self.line_start(ix - 1) + words::prev_start(&text, text.len());
+            }
+            start + words::prev_start(&self.line_text(ix), at - start)
+        }
+    }
+
+    /// Ctrl+← →: by words, following the screen as ← → do (in a right-to-left paragraph ←
+    /// goes forward), as GTK nevis: GtkSourceView 5.22's `move_cursor_words` flips the count
+    /// when the line's first strong character is right-to-left.
+    fn word_move(&mut self, left: bool, select: bool, cx: &mut Context<Self>) {
+        let forward = left == self.caret_rtl();
+        let to = self.word_from(self.cursor(), forward);
+        self.move_or_select(to, select, cx);
+    }
+
+    /// Ctrl+↑ ↓: the start of the paragraph (or the one before), the end (or the one after).
+    fn paragraph_move(&mut self, down: bool, cx: &mut Context<Self>) {
+        let at = self.cursor();
+        let (start, end) = self.line_bounds(at);
+        let to = match (down, at) {
+            (false, at) if at > start => start,
+            (false, _) => self.line_bounds(start.saturating_sub(1)).0,
+            (true, at) if at < end => end,
+            (true, _) => self.line_bounds((end + 1).min(self.rope.len_bytes())).1,
+        };
+        self.move_to(to, cx);
+    }
+
+    /// Home / End: the start or end of the caret's wrapped row (on a wrapped row, the end is
+    /// before the space it wraps at).
+    fn row_edge(&mut self, end: bool, select: bool, cx: &mut Context<Self>) {
+        let caret = self.cursor();
+        let ix = self.rope.byte_to_line(caret);
+        let to = match self.shown.iter().find(|s| s.line == ix) {
+            Some(s) => {
+                let (a, b) = s.lines.row_range(s.view.to_view(caret - s.start));
+                let b = if b < s.view.text.len()
+                    && s.view.text[..b].chars().next_back().is_some_and(char::is_whitespace)
+                {
+                    b - 1
+                } else {
+                    b
+                };
+                s.start + s.view.to_source(if end { b } else { a }).min(s.len)
+            }
+            None => {
+                let (a, b) = self.line_bounds(caret);
+                if end { b } else { a }
+            }
+        };
+        self.move_or_select(to, select, cx);
+    }
+
+    fn note_edge(&mut self, end: bool, select: bool, cx: &mut Context<Self>) {
+        let to = if end { self.rope.len_bytes() } else { 0 };
+        self.move_or_select(to, select, cx);
+    }
+
+    /// Page Up/Down: scrolls a page (less a row) and takes the caret along, at the same place on
+    /// screen.
+    fn page(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
+        let row = px(self.font_size * LINE_HEIGHT);
+        let page = (self.view_height - row).max(row);
+        if !select && self.read_scroll(if down { page / row } else { -page / row }, cx) {
+            return;
+        }
+        match self.caret_point(self.cursor()) {
+            Some((at, h)) => {
+                let x = *self.goal_x.get_or_insert(at.x);
+                self.page_caret = Some((point(x, at.y + h / 2.), select, down));
+            }
+            None => self.reveal = true,
+        }
+        self.pending_scroll += if down { page } else { -page };
+        cx.notify();
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.sel = 0..self.rope.len_bytes();
+        self.reversed = false;
+        self.history.seal();
+        self.own_primary(cx);
+        cx.notify();
+    }
+
+    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sel.is_empty() {
+            let at = self.cursor();
+            if let Some(change) = aids::backspace(&self.rope, at) {
+                return self.aid(change, window, cx);
+            }
+            let prev = self.prev_boundary(at);
+            if prev == at {
+                return window.play_system_bell();
+            }
+            return self.edit(prev..at, "", true, window, cx);
+        }
+        self.edit(self.sel.clone(), "", false, window, cx);
+    }
+
+    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sel.is_empty() {
+            let at = self.cursor();
+            let next = self.next_boundary(at);
+            if next == at {
+                return window.play_system_bell();
+            }
+            return self.edit(at..next, "", true, window, cx);
+        }
+        self.edit(self.sel.clone(), "", false, window, cx);
+    }
+
+    /// Ctrl+Backspace / Ctrl+Delete: to the word's start before the caret, or its end after it
+    /// (in reading order); a selection is deleted as it is.
+    fn delete_word(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let range = if self.sel.is_empty() {
+            let at = self.cursor();
+            let to = self.word_from(at, forward);
+            // Backward from a line's start or its indent: only the line break or the indent.
+            let indent = (!forward).then(|| aids::word_back(&self.rope, at)).flatten();
+            indent.unwrap_or(at.min(to)..at.max(to))
+        } else {
+            self.sel.clone()
+        };
+        if range.is_empty() {
+            return window.play_system_bell();
+        }
+        self.edit(range, "", false, window, cx);
+    }
+
+    /// A writing aid's change, as one undo step (a lone line break typed may join the typing).
+    fn aid(&mut self, change: aids::Change, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading.on {
+            return;
+        }
+        let single = change.range.is_empty() && change.text == "\n";
+        self.apply(change.range, &change.text, single);
+        let len = self.rope.len_bytes();
+        self.sel = change.sel.start.min(len)..change.sel.end.min(len);
+        self.reversed = change.reversed;
+        self.goal_x = None;
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        let lists = nevis_core::settings::get().continue_lists;
+        let change = aids::enter(&self.rope, self.sel.clone(), self.cursor(), self.markdown, lists);
+        self.aid(change, window, cx);
+    }
+
+    fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(self.sel.clone(), "\n", self.sel.is_empty(), window, cx);
+    }
+
+    fn tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.indent(false, window, cx);
+    }
+
+    fn outdent(&mut self, _: &Outdent, window: &mut Window, cx: &mut Context<Self>) {
+        self.indent(true, window, cx);
+    }
+
+    fn indent(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(change) = aids::tab(&self.rope, self.sel.clone(), self.reversed, self.markdown, back) {
+            self.aid(change, window, cx);
+        }
+    }
+
+    fn move_lines(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(change) = aids::move_lines(&self.rope, self.sel.clone(), down) {
+            self.aid(change, window, cx);
+        }
+    }
+
+    fn make_link(&mut self, _: &MakeLink, window: &mut Window, cx: &mut Context<Self>) {
+        if self.markdown {
+            let change = aids::make_link(&self.selected_text(), self.sel.clone());
+            self.aid(change, window, cx);
+        }
+    }
+
+    /// A table command on the caret's cell; a bell when the caret is not in a table.
+    fn table_command(&mut self, how: tables::Edit, window: &mut Window, cx: &mut Context<Self>) {
+        let caret = self.cursor();
+        let change = (self.markdown && !aids::in_code(&self.rope, self.rope.byte_to_line(caret)))
+            .then(|| aids::table(&self.rope, caret, how))
+            .flatten();
+        match change {
+            Some(change) => self.aid(change, window, cx),
+            None => window.play_system_bell(),
+        }
+    }
+
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() || self.reading.on {
+            return;
+        }
+        let Some(e) = self.history.undo() else {
+            return window.play_system_bell();
+        };
+        self.replace(e.start..e.start + e.new.len(), &e.old);
+        let len = self.rope.len_bytes();
+        self.sel = e.sel_before.start.min(len)..e.sel_before.end.min(len);
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() || self.reading.on {
+            return;
+        }
+        let Some(e) = self.history.redo() else {
+            return window.play_system_bell();
+        };
+        self.replace(e.start..e.start + e.old.len(), &e.new);
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn selected_text(&self) -> String {
+        self.rope.byte_slice(self.sel.clone()).to_string()
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.sel.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.copied_text()));
+        }
+    }
+
+    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sel.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
+            self.edit(self.sel.clone(), "", false, window, cx);
+        }
+    }
+
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        let item = crate::devhooks::pasted().or_else(|| cx.read_from_clipboard());
+        if item.as_ref().is_some_and(|item| self.paste_attachment(item, window, cx)) {
+            return;
+        }
+        if let Some(text) = item.and_then(|item| item.text()) {
+            if self.markdown
+                && let Some(change) = aids::paste_link(&self.selected_text(), &text, self.sel.clone())
+            {
+                return self.aid(change, window, cx);
+            }
+            self.edit(self.sel.clone(), &text.replace("\r\n", "\n"), false, window, cx);
+        }
+    }
+
+    fn edit(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        single: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reading.on {
+            return;
+        }
+        self.change(range, text, single, window, cx);
+    }
+
+    /// `edit`, in the rendered view too: for changes nevis makes itself (links settled or
+    /// followed, files dropped), which must not be lost there; only typing is kept out.
+    fn change(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        single: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply(range, text, single);
+        self.goal_x = None;
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    /// The word or paragraph (with its line break) under `at`, for double and triple clicks.
+    fn unit_at(&self, at: usize, unit: usize) -> Range<usize> {
+        let (start, end) = self.line_bounds(at);
+        match unit {
+            2 => {
+                let r = words::around(&self.line_text(self.rope.byte_to_line(at)), at - start);
+                start + r.start..start + r.end
+            }
+            _ => start..(end + 1).min(self.rope.len_bytes()),
+        }
+    }
+
+    fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if self.reading.on && self.read_click(e, cx) {
+            return;
+        }
+        if e.click_count == 1
+            && !e.modifiers.shift
+            && !e.modifiers.alt
+            && !e.modifiers.control
+            && let Some(task) = blocks::task_at(&self.tasks, e.position)
+        {
+            if self.reading.mirror {
+                return cx.emit(Event::Tick(task));
+            }
+            return self.toggle_task(task, window, cx);
+        }
+        if e.click_count == 1
+            && !e.modifiers.shift
+            && !e.modifiers.alt
+            && let Some(at) = self.followable_at(e.position, e.modifiers.control)
+        {
+            return self.follow(at, e.modifiers.control, cx);
+        }
+        self.selecting = true;
+        let at = self.index_at(e.position);
+        let unit = e.click_count.clamp(1, 3);
+        if unit == 1 {
+            self.drag = (1, at..at);
+            self.move_or_select(at, e.modifiers.shift, cx);
+        } else {
+            let range = self.unit_at(at, unit);
+            self.drag = (unit, range.clone());
+            self.sel = range;
+            self.reversed = false;
+            self.moved();
+            cx.notify();
+        }
+    }
+
+    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.selecting) {
+            self.own_primary(cx);
+            // The markup of the lines now being edited shows.
+            cx.notify();
+        }
+    }
+
+    fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting {
+            let hand = blocks::task_at(&self.tasks, e.position).is_some()
+                || self.followable_at(e.position, e.modifiers.control).is_some()
+                || self.read_target_at(e.position).is_some();
+            if hand != self.hand {
+                self.hand = hand;
+                cx.notify();
+            }
+            return;
+        }
+        let at = self.index_at(e.position);
+        match &self.drag {
+            (1, _) => self.select_to(at, cx),
+            (unit, first) => {
+                // By whole words or paragraphs, from the first one clicked.
+                let r = self.unit_at(at, *unit);
+                self.reversed = r.start < first.start;
+                self.sel = first.start.min(r.start)..first.end.max(r.end);
+                self.moved();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Middle-click: the primary selection pasted where clicked, as in GTK.
+    fn middle_click(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if self.reading.on {
+            return;
+        }
+        let Some(text) = cx.read_from_primary().and_then(|item| item.text()) else {
+            return;
+        };
+        let at = self.index_at(e.position);
+        self.place(at, false);
+        self.edit(at..at, &text.replace("\r\n", "\n"), false, window, cx);
+    }
+
+    /// The composition stops as it is (or was cancelled): what it left is one undo step.
+    fn end_composition(&mut self) {
+        if let Some((start, old, sel_before)) = self.compose.take() {
+            let now = self.marked.take().map_or(String::new(), |m| {
+                self.rope.byte_slice(m).to_string()
+            });
+            self.history.record(start, old, now, sel_before, false);
+        }
+        self.marked = None;
+    }
+
+    fn offset_to_utf16(&self, offset: usize) -> usize {
+        let offset = offset.min(self.rope.len_bytes());
+        self.rope.char_to_utf16_cu(self.rope.byte_to_char(offset))
+    }
+
+    fn offset_from_utf16(&self, offset: usize) -> usize {
+        let offset = offset.min(self.rope.len_utf16_cu());
+        self.rope.char_to_byte(self.rope.utf16_cu_to_char(offset))
+    }
+
+    fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.offset_from_utf16(range.start)
+            ..self
+                .offset_from_utf16(range.end)
+                .max(self.offset_from_utf16(range.start))
+    }
+
+    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+    }
+}
+
+/// The text runs of a paragraph's view, each kind looking as GTK nevis's tag for it (where
+/// kinds overlap, the later one's look wins, as tag priority does there): Persian in
+/// Vazirmatn (named per run, so bold stays bold), the rest in the text font, code in the code
+/// font (all of a file that isn't Markdown); the IME's `marked` range underlined.
+pub fn runs_for(view: &View, marked: Option<Range<usize>>, theme: &Theme, markdown: bool) -> Vec<TextRun> {
+    let c = &theme.colors;
+    let mut out = Vec::new();
+    let mut at = 0;
+    for &(len, kinds) in &view.runs {
+        let (mut mono, mut weight, mut italic, mut color) = (!markdown, FontWeight::NORMAL, false, c.text);
+        let (mut underline, mut strike) = (false, false);
+        for kind in style::ALL.into_iter().filter(|&k| markdown::has(kinds, k)) {
+            match kind {
+                Kind::Quote => color = c.quote,
+                Kind::CodeBlock => (mono, color) = (true, c.code),
+                Kind::Frontmatter | Kind::Html => (mono, color) = (true, c.dim),
+                Kind::Table => mono = true,
+                Kind::H1 | Kind::H2 | Kind::H3 | Kind::H4 | Kind::H5 | Kind::H6 => {
+                    (weight, color) = (FontWeight(650.), c.heading);
+                }
+                Kind::Strong => weight = FontWeight::BOLD,
+                Kind::Emphasis => italic = true,
+                Kind::Strike => (strike, color) = (true, c.dim),
+                // Their backgrounds are drawn behind them (see `chips`).
+                Kind::Highlight => {}
+                Kind::Code => (mono, color) = (true, c.code),
+                Kind::LinkText => (color, underline) = (c.link, true),
+                Kind::Tag => color = c.accent,
+                Kind::ListMarker => (color, weight) = (c.bullet, FontWeight::BOLD),
+                Kind::Task => (mono, color, weight) = (true, c.accent, FontWeight::BOLD),
+                Kind::Url => color = c.dim,
+                Kind::Comment => (color, italic) = (c.dim, true),
+                Kind::Marker => color = c.marker,
+            }
+        }
+        // Drawn over (`markdown::CLEAR`): there, unseen.
+        let color = if kinds & markdown::CLEAR != 0 { gpui::transparent_black() } else { hsla(color) };
+        let mut piece_at = at;
+        for (piece, persian) in fonts::by_script(&view.text[at..at + len]) {
+            let family = match (persian, mono) {
+                (true, _) => fonts::PERSIAN.into(),
+                (false, false) => theme.body.clone(),
+                (false, true) => theme.mono.clone(),
+            };
+            let line = |color| UnderlineStyle {
+                color: Some(color),
+                thickness: px(1.),
+                wavy: false,
+            };
+            let run = TextRun {
+                len: 0,
+                font: Font {
+                    style: if italic { FontStyle::Italic } else { FontStyle::Normal },
+                    ..fonts::font(family, weight)
+                },
+                color,
+                background_color: None,
+                underline: underline.then(|| line(color)),
+                strikethrough: strike.then(|| StrikethroughStyle {
+                    thickness: px(1.),
+                    color: Some(color),
+                }),
+            };
+            let end = piece_at + piece;
+            let mut cuts = vec![piece_at, end];
+            if let Some(m) = &marked {
+                cuts.extend(
+                    [m.start, m.end]
+                        .into_iter()
+                        .filter(|&c| c > piece_at && c < end),
+                );
+            }
+            cuts.sort_unstable();
+            for w in cuts.windows(2) {
+                let underlined = marked
+                    .as_ref()
+                    .is_some_and(|m| w[0] >= m.start && w[1] <= m.end);
+                out.push(TextRun {
+                    len: w[1] - w[0],
+                    underline: if underlined { Some(line(color)) } else { run.underline },
+                    ..run.clone()
+                });
+            }
+            piece_at = end;
+        }
+        at += len;
+    }
+    out.retain(|r| r.len > 0);
+    out
+}
+
+/// The backgrounds in a paragraph's `view`, its rows laid out as `lines` from `origin`, a piece
+/// on each row: highlights' (GTK nevis's tag background), and the rounded chips behind inline
+/// code and #tags (as its `chips`). Drawn here rather than by GPUI's text runs, which go
+/// wrong in right-to-left text.
+fn chips(view: &View, lines: &Lines, origin: Point<Pixels>, theme: &Theme) -> Vec<PaintQuad> {
+    let c = &theme.colors;
+    let mut out = Vec::new();
+    let kinds = [
+        (Kind::Highlight, Rgb { a: 0.32, ..c.changed }, px(0.), px(0.)),
+        (Kind::Code, c.code_background, px(2.), px(4.)),
+        (Kind::Tag, Rgb { a: 0.10, ..c.accent }, px(2.), px(4.)),
+    ];
+    for (kind, color, pad, radius) in kinds {
+        for range in view.stretches(kind) {
+            for b in lines.spans(range.start, range.end) {
+                let b = Bounds::new(
+                    origin + b.origin + point(-pad, px(1.)),
+                    size(b.size.width + pad * 2., (b.size.height - px(2.)).max(px(1.))),
+                );
+                out.push(fill(b, hsla(color)).corner_radii(radius));
+            }
+        }
+    }
+    out
+}
+
+impl EntityInputHandler for Editor {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.range_from_utf16(&range_utf16);
+        actual_range.replace(self.range_to_utf16(&range));
+        Some(self.rope.byte_slice(range).to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.range_to_utf16(&self.sel),
+            reversed: self.reversed,
+        })
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sel = self.range_from_utf16(&range_utf16);
+        self.reversed = false;
+        cx.notify();
+    }
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.rope.len_utf16_cu())
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.as_ref().map(|r| self.range_to_utf16(r))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.end_composition();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range_utf16
+            .map(|r| self.range_from_utf16(&r))
+            .or(self.marked.clone())
+            .unwrap_or(self.sel.clone());
+        if self.compose.is_some() && self.marked.as_ref() == Some(&range) {
+            // The composition committed: one undo step from before it started.
+            if let Some((start, old, sel_before)) = self.compose.take() {
+                self.replace(range, text);
+                self.history.record(start, old, text.to_owned(), sel_before, false);
+            }
+            self.goal_x = None;
+            window.notify_text_input_changed(&self.focus);
+            cx.notify();
+            return;
+        }
+        self.end_composition();
+        // A key typed (one character) may join the typing before it.
+        let single = text.chars().count() == 1;
+        self.edit(range, text, single, window, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        new_selected_utf16: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range_utf16
+            .map(|r| self.range_from_utf16(&r))
+            .or(self.marked.clone())
+            .unwrap_or(self.sel.clone());
+        if self.compose.is_some() && self.marked.as_ref() != Some(&range) {
+            self.end_composition();
+        }
+        if self.compose.is_none() {
+            let old = self.rope.byte_slice(range.clone()).to_string();
+            self.compose = Some((range.start, old, self.sel.clone()));
+        }
+        // The text being composed isn't an undo step until it is committed.
+        self.replace(range.clone(), text);
+        self.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
+        if let Some(selected) = new_selected_utf16 {
+            let base = self.offset_to_utf16(range.start);
+            let len = text.encode_utf16().count();
+            self.sel = self
+                .range_from_utf16(&(base + selected.start.min(len)..base + selected.end.min(len)));
+        }
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let range = self.range_from_utf16(&range_utf16);
+        let (a, h) = self.caret_point(range.start)?;
+        let b = self.caret_point(range.end).map_or(a, |(b, _)| b);
+        let right = if a.y == b.y { a.x.max(b.x) } else { a.x };
+        Some(Bounds::from_corners(
+            point(a.x.min(right), a.y),
+            point(right.max(a.x + px(1.)), a.y + h),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        p: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.offset_to_utf16(self.index_at(p)))
+    }
+}
+
+/// What a frame paints: each paragraph's shaped text with its origin, alignment and row
+/// height; the chips behind code and tags; the selection; the caret.
+struct Painted {
+    lines: Vec<(WrappedLine, Point<Pixels>, TextAlign, Pixels)>,
+    /// Panels behind blocks, under everything; marks and drawings over the text.
+    behind: Vec<Paint>,
+    chips: Vec<PaintQuad>,
+    /// Misspelled words' wavy underlines: where each starts, its width and look.
+    squiggles: Vec<(Point<Pixels>, Pixels, UnderlineStyle)>,
+    /// Line numbers, with their line's row height.
+    numbers: Vec<(ShapedLine, Point<Pixels>, Pixels)>,
+    selection: Vec<PaintQuad>,
+    over: Vec<Paint>,
+    cursor: Option<PaintQuad>,
+}
+
+struct EditorElement {
+    editor: Entity<Editor>,
+}
+
+impl Element for EditorElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Painted;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Painted {
+        self.editor
+            .update(cx, |editor, cx| editor.layout(bounds, window, cx))
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        painted: &mut Painted,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus = self.editor.read(cx).focus.clone();
+        // The rendered view takes no typing.
+        if !self.editor.read(cx).reading.on {
+            window.handle_input(
+                &focus,
+                ElementInputHandler::new(bounds, self.editor.clone()),
+                cx,
+            );
+        }
+        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            for item in &painted.behind {
+                item.paint(window, cx);
+            }
+            for quad in painted.chips.drain(..).chain(painted.selection.drain(..)) {
+                window.paint_quad(quad);
+            }
+            let width = self.editor.read(cx).heights_width;
+            for (line, origin, align, line_height) in &painted.lines {
+                let line_bounds = Bounds::new(*origin, size(width, line.size(*line_height).height));
+                if let Err(err) =
+                    line.paint(*origin, *line_height, *align, Some(line_bounds), window, cx)
+                {
+                    eprintln!("nevis-gpui: paint: {err}");
+                }
+            }
+            for item in &painted.over {
+                item.paint(window, cx);
+            }
+            for (origin, width, style) in &painted.squiggles {
+                window.paint_underline(*origin, *width, style);
+            }
+            for (number, origin, line_height) in &painted.numbers {
+                if let Err(err) =
+                    number.paint(*origin, *line_height, TextAlign::Left, None, window, cx)
+                {
+                    eprintln!("nevis-gpui: paint: {err}");
+                }
+            }
+            if focus.is_focused(window)
+                && let Some(cursor) = painted.cursor.take()
+            {
+                window.paint_quad(cursor);
+            }
+        });
+        self.editor
+            .update(cx, |editor, cx| {
+                crate::bench::painted(editor, window, cx);
+                editor.switch_painted();
+                crate::devhooks::painted(cx);
+            });
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_find(cx);
+        self.queue_autosave(window, cx);
+        let note = div()
+            .id("editor")
+            .role(if self.reading.on { gpui::Role::Document } else { gpui::Role::MultilineTextInput })
+            .aria_label(if self.reading.on { "Note, rendered" } else { "Note" })
+            .key_context("Editor")
+            .track_focus(&self.focus)
+            .cursor(if self.hand { CursorStyle::PointingHand } else { CursorStyle::IBeam })
+            .size_full()
+            // No background of its own: the page under it is a rounded panel in that colour.
+            .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::left))
+            .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::up))
+            .on_action(cx.listener(Self::down))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_up))
+            .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::enter))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::save_as))
+            .on_action(cx.listener(Self::toggle_line_numbers))
+            .on_action(cx.listener(Self::tab))
+            .on_action(cx.listener(Self::outdent))
+            .on_action(cx.listener(Self::newline))
+            .on_action(cx.listener(Self::make_link))
+            .on_action(cx.listener(|e, _: &MoveLinesUp, w, cx| e.move_lines(false, w, cx)))
+            .on_action(cx.listener(|e, _: &MoveLinesDown, w, cx| e.move_lines(true, w, cx)))
+            .on_action(cx.listener(|e, _: &TableAddColumn, w, cx| e.table_command(tables::Edit::AddColumn, w, cx)))
+            .on_action(cx.listener(|e, _: &TableDeleteColumn, w, cx| e.table_command(tables::Edit::DeleteColumn, w, cx)))
+            .on_action(cx.listener(|e, _: &TableAlignLeft, w, cx| {
+                e.table_command(tables::Edit::Align(tables::Align::Left), w, cx)
+            }))
+            .on_action(cx.listener(|e, _: &TableAlignCenter, w, cx| {
+                e.table_command(tables::Edit::Align(tables::Align::Center), w, cx)
+            }))
+            .on_action(cx.listener(|e, _: &TableAlignRight, w, cx| {
+                e.table_command(tables::Edit::Align(tables::Align::Right), w, cx)
+            }))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(|e, _: &DeleteWordBack, w, cx| e.delete_word(false, w, cx)))
+            .on_action(cx.listener(|e, _: &DeleteWordForward, w, cx| e.delete_word(true, w, cx)))
+            .on_action(cx.listener(|e, _: &WordLeft, _, cx| e.word_move(true, false, cx)))
+            .on_action(cx.listener(|e, _: &WordRight, _, cx| e.word_move(false, false, cx)))
+            .on_action(cx.listener(|e, _: &SelectWordLeft, _, cx| e.word_move(true, true, cx)))
+            .on_action(cx.listener(|e, _: &SelectWordRight, _, cx| e.word_move(false, true, cx)))
+            .on_action(cx.listener(|e, _: &ParagraphUp, _, cx| e.paragraph_move(false, cx)))
+            .on_action(cx.listener(|e, _: &ParagraphDown, _, cx| e.paragraph_move(true, cx)))
+            .on_action(cx.listener(|e, _: &Home, _, cx| e.row_edge(false, false, cx)))
+            .on_action(cx.listener(|e, _: &End, _, cx| e.row_edge(true, false, cx)))
+            .on_action(cx.listener(|e, _: &SelectHome, _, cx| e.row_edge(false, true, cx)))
+            .on_action(cx.listener(|e, _: &SelectEnd, _, cx| e.row_edge(true, true, cx)))
+            .on_action(cx.listener(|e, _: &NoteStart, _, cx| e.note_edge(false, false, cx)))
+            .on_action(cx.listener(|e, _: &NoteEnd, _, cx| e.note_edge(true, false, cx)))
+            .on_action(cx.listener(|e, _: &SelectNoteStart, _, cx| e.note_edge(false, true, cx)))
+            .on_action(cx.listener(|e, _: &SelectNoteEnd, _, cx| e.note_edge(true, true, cx)))
+            .on_action(cx.listener(|e, _: &PageUp, _, cx| e.page(false, false, cx)))
+            .on_action(cx.listener(|e, _: &PageDown, _, cx| e.page(true, false, cx)))
+            .on_action(cx.listener(|e, _: &SelectPageUp, _, cx| e.page(false, true, cx)))
+            .on_action(cx.listener(|e, _: &SelectPageDown, _, cx| e.page(true, true, cx)))
+            .on_scroll(cx.listener(Self::scroll))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::middle_click))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_drop(cx.listener(Self::drop_files))
+            .child(EditorElement {
+                editor: cx.entity(),
+            });
+        let note = self.with_completion(note, window, cx);
+        let note = self.with_spelling(note, window, cx);
+        self.with_find_bar(note, window, cx)
+    }
+}
+
+impl Focusable for Editor {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
