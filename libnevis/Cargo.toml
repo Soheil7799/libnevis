@@ -10,6 +10,8 @@ readme = "README.md"
 keywords = ["gpui", "editor", "markdown", "rtl", "bidi"]
 categories = ["gui", "text-editors"]
 # The toolchain it is built and tested with (the vendored GPUI needs 1.99 with its local edits).
+# Not on crates.io until the vendored patches are upstream (README): a tag of this repository.
+publish = false
 rust-version = "1.99"
 
 [features]

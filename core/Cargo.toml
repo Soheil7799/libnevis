@@ -11,6 +11,8 @@ keywords = ["markdown", "notes", "editor", "rtl"]
 categories = ["parser-implementations", "text-editors"]
 # The newest API it uses (`is_multiple_of`) is from 1.87, as clippy's `incompatible_msrv` checks;
 # libnevis needs 1.99 for the vendored GPUI.
+# Not on crates.io until the vendored patches are upstream (README): a tag of this repository.
+publish = false
 rust-version = "1.87"
 
 [dependencies]
