@@ -1,11 +1,11 @@
 # GPUI, vendored, with the patches loom carries until Zed merges them
 
-**In nevis:** this whole `vendor/` folder was copied unchanged from loom (its
-branch `gpui`) at loom commit `5e2c47be5c13cd7f30cfb8479109ed84fe43f4e7`, the last one that
-touched `vendor/` (2026-11-26, nevis ticket 01). One patch set serves both apps: re-vendor in
-loom first, then copy the folder here again. Below, "loom" reads as "nevis" too: nevis's root
-`Cargo.toml` repeats the same three `[patch.crates-io]` entries, and `nevis-gpui` (`app/`) is
-the crate that depends on these.
+**Here:** this repository is where the patch set lives now; nevis and loom both take GPUI,
+its platform crates and cosmic-text from a tag of it, as libnevis's README says. The folder
+first came from loom (its branch `gpui`, commit `5e2c47be5c13cd7f30cfb8479109ed84fe43f4e7`,
+2026-11-26), and nevis patched it further; both apps now build on this one copy. Below,
+"loom" and "nevis" name the app that asked for a patch; the root `Cargo.toml` repeats Zed's
+three `[patch.crates-io]` entries, as every host does.
 
 `zed/` holds GPUI's crates from Zed `f98c2c100d217ace3ca99564cfc4573612d43d47` (2026-11-24),
 patched. Only these 21 crates, all Apache-2.0 (each `Cargo.toml`'s `license` checked; the text is

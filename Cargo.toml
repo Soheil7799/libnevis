@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["libnevis", "core"]
+# Zed's GPUI crates and cosmic-text, patched (vendor/PATCHES.md): built only as libnevis's
+# dependencies, and a host's.
+exclude = ["vendor"]
+
+# Zed's own [patch]es, which cargo ignores in a path dependency, so repeated here; a host
+# repeats them too (libnevis/README.md, Install).
+[patch.crates-io]
+calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
+khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
+# cosmic-text 0.19.0 with four local fixes for right-to-left text and long paragraphs (vendor/PATCHES.md).
+cosmic-text = { path = "vendor/cosmic-text" }
