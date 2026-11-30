@@ -437,13 +437,11 @@ impl LineWrapper {
             rows,
             affix: SharedString::from(truncation_affix.to_owned()),
             from: truncate_from,
-            runs: runs
-                .iter()
-                .map(|run| FontRun {
-                    len: run.len,
-                    font_id: self.text_system.resolve_font(&run.font),
-                })
-                .collect(),
+            runs: {
+                let mut font_runs = Vec::new();
+                self.font_runs(line.len(), runs, &mut font_runs);
+                font_runs
+            },
         };
         // shortcut: a new width is a new search (a 40 KB clamped text takes about 26 ms in a
         // release build), so resizing a window full of long clamped Persian text can drop
@@ -490,24 +488,12 @@ impl LineWrapper {
             } else {
                 truncate_at(&mut text, &mut probe_runs, line, kept, &key.affix, key.from);
             }
-            font_runs.clear();
-            font_runs.extend(probe_runs.iter().map(|run| FontRun {
-                len: run.len,
-                font_id: self.text_system.resolve_font(&run.font),
-            }));
-            // Merged as `shape_text` merges them, so the probe is shaped as it is drawn (a
-            // middle cut leaves two runs of one font around the affix).
-            font_runs.dedup_by(|next, previous| {
-                previous.font_id == next.font_id && {
-                    previous.len += next.len;
-                    true
-                }
-            });
+            self.font_runs(text.len(), &probe_runs, &mut font_runs);
             if key.rows <= 1 {
                 let platform = &self.text_system.platform_text_system;
                 platform.layout_line(&text, self.font_size, &font_runs).width <= width
             } else {
-                self.row_count(&text, &font_runs, width) <= key.rows
+                self.row_count(&text, &font_runs, width, key.rows) <= key.rows
             }
         };
         // From keeping nothing (the affix alone) to keeping the whole line.
@@ -537,10 +523,40 @@ impl LineWrapper {
         fitting.checked_sub(1).map(|ix| cuts[ix])
     }
 
+    /// nevis: `runs` as `shape_text` turns them into font runs for a text of `text_len` bytes:
+    /// empty runs skipped, runs cut at the text's end, and neighbours merged only when their
+    /// font and decoration both match. A probe is then shaped as it is drawn (a middle cut
+    /// leaves two runs of one font around the affix; a coloured word in one font stays apart).
+    fn font_runs(&self, text_len: usize, runs: &[TextRun], out: &mut Vec<FontRun>) {
+        out.clear();
+        let mut left = text_len;
+        let mut previous: Option<&TextRun> = None;
+        for run in runs.iter().filter(|run| run.len > 0) {
+            if left == 0 {
+                break;
+            }
+            let len = run.len.min(left);
+            left -= len;
+            let font_id = self.text_system.resolve_font(&run.font);
+            let same_decoration = previous.is_some_and(|previous| {
+                previous.color == run.color
+                    && previous.underline == run.underline
+                    && previous.strikethrough == run.strikethrough
+                    && previous.background_color == run.background_color
+            });
+            match out.last_mut() {
+                Some(last) if same_decoration && last.font_id == font_id => last.len += len,
+                _ => out.push(FontRun { len, font_id }),
+            }
+            previous = Some(run);
+        }
+    }
+
     /// nevis: the rows `text` takes wrapped to `wrap_width`, each hard line as `shape_text`
-    /// lays it out and wraps it. `font_runs` cover `text`, its newlines included. Blank lines
-    /// at the end take none: the unshaped clamp shows them without an affix too.
-    fn row_count(&self, text: &str, font_runs: &[FontRun], wrap_width: Pixels) -> usize {
+    /// lays it out and wraps it, counted until they pass `limit`. `font_runs` cover `text`, its
+    /// newlines included. Blank lines and spaces at the end take none: the unshaped clamp
+    /// shows them without an affix too.
+    fn row_count(&self, text: &str, font_runs: &[FontRun], wrap_width: Pixels, limit: usize) -> usize {
         let platform = &self.text_system.platform_text_system;
         let mut runs = font_runs.iter().copied().filter(|run| run.len > 0).peekable();
         let mut line_runs = Vec::new();
@@ -572,6 +588,9 @@ impl LineWrapper {
                     .layout_line(hard_line, self.font_size, &line_runs)
                     .wrapped_row_count(hard_line, wrap_width)
             };
+            if rows > limit {
+                break;
+            }
         }
         rows
     }
@@ -594,6 +613,21 @@ impl LineWrapper {
         runs: &'a [TextRun],
         truncate_from: TruncateFrom,
     ) -> (SharedString, Cow<'a, [TextRun]>) {
+        // nevis: text with a right-to-left letter is measured shaped and wrapped, from the end
+        // or the start: summed isolated widths cut most of a Persian row early.
+        if max_lines > 1
+            && truncate_from != TruncateFrom::Middle
+            && text.chars().any(is_right_to_left)
+        {
+            return self.truncate_line_shaped(
+                text,
+                wrap_width,
+                max_lines,
+                truncation_affix,
+                runs,
+                truncate_from,
+            );
+        }
         if max_lines <= 1 || truncate_from == TruncateFrom::Start {
             return self.truncate_line(
                 text,
@@ -605,19 +639,6 @@ impl LineWrapper {
         }
         if truncate_from == TruncateFrom::Middle {
             return self.truncate_line(text, wrap_width, truncation_affix, runs, truncate_from);
-        }
-
-        // nevis: text with a right-to-left letter is measured shaped and wrapped, as
-        // `truncate_line` measures one line: summed isolated widths cut most of a row early.
-        if text.chars().any(is_right_to_left) {
-            return self.truncate_line_shaped(
-                text,
-                wrap_width,
-                max_lines,
-                truncation_affix,
-                runs,
-                TruncateFrom::End,
-            );
         }
 
         let affix_width: Pixels = truncation_affix

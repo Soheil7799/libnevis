@@ -4,8 +4,9 @@ libnevis follows semantic versioning from 0.1.0. Each API change gets an entry h
 
 ## Unreleased
 
-- Right-to-left text truncated in the middle, or clamped to more than one row, is measured
-  shaped: no longer cut too early, and no space left before the "…".
+- Right-to-left text truncated in the middle, or clamped to more than one row from the end
+  or the start, is measured shaped: no longer cut too early or spilling into a hidden row, and
+  no space left beside the "…".
 - A URL or path too wide for its row breaks after a "/" or "?", not before one.
 
 ## 0.1.0 (2026-11-29)

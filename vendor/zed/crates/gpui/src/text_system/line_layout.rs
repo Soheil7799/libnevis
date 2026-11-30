@@ -273,7 +273,7 @@ impl LineLayout {
         // "?" in this row, taken before cutting where the row overflows.
         let mut separator = None;
         let mut x = px(0.);
-        for &(index, advance) in clusters.iter() {
+        for (cluster_ix, &(index, advance)) in clusters.iter().enumerate() {
             let row_start = row_starts.last().copied().unwrap_or(0);
             x += advance;
             if text.as_bytes()[index] == b'\n' {
@@ -288,8 +288,13 @@ impl LineLayout {
             if x - row_start_x > wrap_width && index > row_start {
                 // nevis: in a word too wide for the row, a "/" or "?" that overflows it hangs past
                 // the edge (a row may not start with one, UAX #14 LB13), and the row breaks after
-                // it. Half an em at most: a run of them ("//////") still wraps.
+                // it. Half an em at most, so a run of them ("//////") still wraps, and only with
+                // more of the line after it (one ending the line wraps as before).
+                let more = clusters
+                    .get(cluster_ix + 1)
+                    .is_some_and(|&(next, _)| text.as_bytes().get(next).is_some_and(|&b| b != b'\n'));
                 if candidate.is_none()
+                    && more
                     && matches!(text.as_bytes()[index], b'/' | b'?')
                     && x - row_start_x <= wrap_width + self.font_size / 2.
                 {

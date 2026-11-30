@@ -169,7 +169,7 @@ nevis-only local edits, marked `// nevis:` (or `# nevis:`), not in loom's copy y
   - Middle truncation and clamps of more than one row (rtl-truncation, 2026-11-30; the Parley
     spike found both cut too early: a two-row clamp lost most of a row, a middle cut left a
     space before the "…"). `truncate_line` sends Middle through `truncate_line_shaped` too,
-    and `truncate_wrapped_line` sends End clamps of more than one row. Shared by all three:
+    and `truncate_wrapped_line` sends End and Start clamps of more than one row. Shared:
     - a cut is the two kept edges (`Kept`: the end of the part before the affix and the
       start of the part after it); a middle cut keeps two thirds of the graphemes kept in
       front, as the unshaped one gives the front two thirds of the width;
@@ -203,8 +203,13 @@ nevis-only local edits, marked `// nevis:` (or `# nevis:`), not in loom's copy y
   `tests/rtl_layout.rs` adds middle cuts and two-row clamps of Persian (tight: one more
   character on the cut side, for a middle cut one on each side, does not fit), which fail
   without the change, and a Persian clamp ending in blank lines shown whole, as the unshaped
-  clamp shows English (blank lines at the end take no row). The probes' font runs are merged
-  as `shape_text` merges them, so a probe is shaped as it is drawn.
+  clamp shows English (blank lines at the end take no row), and Start clamps of Persian
+  over two rows, which were measured as one flat row of twice the width and drew three rows
+  (they fail without the change). The probes' font runs are made as `shape_text` makes them
+  (empty runs skipped, runs cut at the text's end, neighbours merged only when font and
+  decoration match), so a probe is shaped as it is drawn and runs longer than the text cannot
+  panic in it. A right-to-left middle cut in a box narrower than the affix shows nothing, as
+  End and Start do (the unshaped one shows a lone "…").
 
 - A word too wide for its row (rtl-truncation, 2026-11-30). `gpui/src/text_system/line_layout.rs`
   `LineLayout::wrap` cut such a word (a URL) where the row overflowed, so a row could begin
@@ -212,7 +217,8 @@ nevis-only local edits, marked `// nevis:` (or `# nevis:`), not in loom's copy y
   opportunity in the row, it breaks after the last "/" or "?" in it (UAX #14 allows a break
   there before a letter or digit; GPUI's line segmenter does not report one inside a URL),
   keeping one passed in the row before when the new row holds it; and a "/" or "?" that
-  overflows the row by half an em or less hangs past its edge, so the row breaks after it.
+  overflows the row by half an em or less hangs past its edge when more of the line follows,
+  so the row breaks after it.
   `https://example.com/docs?id=42` at 90 px wraps as `https://` | `example.com/` |
   `docs?id=42`. It applies to all text, left to right too. Words with no "/" or "?" break
   as before, and so does a run of them ("//////"). Tested by `libnevis` `tests/rtl_layout.rs`
