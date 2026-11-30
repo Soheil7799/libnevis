@@ -445,6 +445,9 @@ impl LineWrapper {
                 })
                 .collect(),
         };
+        // shortcut: a new width is a new search (a 40 KB clamped text takes about 26 ms in a
+        // release build), so resizing a window full of long clamped Persian text can drop
+        // frames; bound the candidates by what the rows can hold if that shows.
         let cut = match self.char_widths.shaped_cuts.get(&key) {
             Some(&cut) => cut,
             None => {
@@ -492,6 +495,14 @@ impl LineWrapper {
                 len: run.len,
                 font_id: self.text_system.resolve_font(&run.font),
             }));
+            // Merged as `shape_text` merges them, so the probe is shaped as it is drawn (a
+            // middle cut leaves two runs of one font around the affix).
+            font_runs.dedup_by(|next, previous| {
+                previous.font_id == next.font_id && {
+                    previous.len += next.len;
+                    true
+                }
+            });
             if key.rows <= 1 {
                 let platform = &self.text_system.platform_text_system;
                 platform.layout_line(&text, self.font_size, &font_runs).width <= width
@@ -527,13 +538,14 @@ impl LineWrapper {
     }
 
     /// nevis: the rows `text` takes wrapped to `wrap_width`, each hard line as `shape_text`
-    /// lays it out and wraps it. `font_runs` cover `text`, its newlines included.
+    /// lays it out and wraps it. `font_runs` cover `text`, its newlines included. Blank lines
+    /// at the end take none: the unshaped clamp shows them without an affix too.
     fn row_count(&self, text: &str, font_runs: &[FontRun], wrap_width: Pixels) -> usize {
         let platform = &self.text_system.platform_text_system;
         let mut runs = font_runs.iter().copied().filter(|run| run.len > 0).peekable();
         let mut line_runs = Vec::new();
         let mut rows = 0;
-        for hard_line in text.split('\n') {
+        for hard_line in text.trim_end().split('\n') {
             // This line's share of the runs, then the newline's byte.
             line_runs.clear();
             let mut left = hard_line.len();

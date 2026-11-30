@@ -201,18 +201,23 @@ nevis-only local edits, marked `// nevis:` (or `# nevis:`), not in loom's copy y
   5 px "…") recorded with the unpatched code. Carry it to loom; upstream only with the
   maintainer's OK.
   `tests/rtl_layout.rs` adds middle cuts and two-row clamps of Persian (tight: one more
-  character on the cut side does not fit); they fail without the change.
+  character on the cut side, for a middle cut one on each side, does not fit), which fail
+  without the change, and a Persian clamp ending in blank lines shown whole, as the unshaped
+  clamp shows English (blank lines at the end take no row). The probes' font runs are merged
+  as `shape_text` merges them, so a probe is shaped as it is drawn.
 
 - A word too wide for its row (rtl-truncation, 2026-11-30). `gpui/src/text_system/line_layout.rs`
   `LineLayout::wrap` cut such a word (a URL) where the row overflowed, so a row could begin
   with "/" (`ple.com` | `/docs?`), which UAX #14 forbids (LB13). Now, with no break
   opportunity in the row, it breaks after the last "/" or "?" in it (UAX #14 allows a break
-  there; GPUI's line segmenter does not report one inside a URL), keeping one passed in the
-  row before when the new row holds it; and a "/" or "?" that overflows the row hangs past
-  its edge, so the row breaks after it. `https://example.com/docs?id=42` at 90 px wraps as
-  `https://` | `example.com/` | `docs?id=42`. Words with no "/" or "?" break as before.
-  Tested by `libnevis` `tests/rtl_layout.rs` (the link paragraph at 90 px), which fails
-  without it. Carry it to loom; upstream only with the maintainer's OK.
+  there before a letter or digit; GPUI's line segmenter does not report one inside a URL),
+  keeping one passed in the row before when the new row holds it; and a "/" or "?" that
+  overflows the row by half an em or less hangs past its edge, so the row breaks after it.
+  `https://example.com/docs?id=42` at 90 px wraps as `https://` | `example.com/` |
+  `docs?id=42`. It applies to all text, left to right too. Words with no "/" or "?" break
+  as before, and so does a run of them ("//////"). Tested by `libnevis` `tests/rtl_layout.rs`
+  (Persian and English link paragraphs at 90 px, which fail without it, and
+  `a_run_of_slashes_still_wraps`). Carry it to loom; upstream only with the maintainer's OK.
 
 ## cosmic-text 0.19.0, vendored with four local fixes (nevis only)
 

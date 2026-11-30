@@ -122,3 +122,32 @@ fn right_to_left_cases_pass() {
     report(&mut failed, "bold vazirmatn", String::new(), bad);
     assert!(failed.is_empty(), "{} case(s) failed:\n{}", failed.len(), failed.join("\n"));
 }
+
+/// A run of "/" with no break opportunity still wraps: each hangs at most half an em past the
+/// row's edge (a lone "/" hangs so the row can break after it).
+#[test]
+fn a_run_of_slashes_still_wraps() {
+    let ts = WindowTextSystem::new(system());
+    let text = format!("a {}", "/".repeat(80));
+    let line = shape(&ts, &text, Some(90.), FontWeight::NORMAL);
+    let rows = laid(&line).rows;
+    assert!(rows.len() > 2, "{} rows", rows.len());
+    let lefts: Vec<f32> = rows.iter().map(|r| r.iter().map(|g| g.x).fold(f32::MAX, f32::min)).collect();
+    for (k, left) in lefts.iter().enumerate() {
+        let right = lefts.get(k + 1).copied().unwrap_or(line.width().as_f32());
+        assert!(right - left <= 90. + oracle::SIZE / 2., "row {k}: {:.1} px", right - left);
+    }
+}
+
+/// Persian clamped to two rows that ends in blank lines is shown whole, with no "…", as the
+/// unshaped clamp shows English.
+#[test]
+fn a_clamp_ignores_blank_lines_at_the_end() {
+    let system = system();
+    for text in ["سلام\n\n\n\n", "سلام دنیا\n", "Hello\n\n\n\n"] {
+        let r = runs(text, FontWeight::NORMAL);
+        let mut wrapper = system.line_wrapper(font("Vazirmatn", FontWeight::NORMAL), px(oracle::SIZE));
+        let (shown, _) = wrapper.truncate_wrapped_line(text.into(), px(200.), 2, "…", &r, TruncateFrom::End);
+        assert_eq!(shown.as_ref(), text);
+    }
+}

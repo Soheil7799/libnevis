@@ -269,8 +269,8 @@ impl LineLayout {
         let mut row_starts = SmallVec::<[usize; 1]>::new();
         let mut row_start_x = px(0.);
         let mut candidate = None;
-        // nevis: in a word too wide for a row (a URL, a path), the last place after a
-        // separator such as "/" or "." in this row, taken before cutting where the row overflows.
+        // nevis: in a word too wide for a row (a URL, a path), the last place after a "/" or
+        // "?" in this row, taken before cutting where the row overflows.
         let mut separator = None;
         let mut x = px(0.);
         for &(index, advance) in clusters.iter() {
@@ -287,8 +287,12 @@ impl LineLayout {
             }
             if x - row_start_x > wrap_width && index > row_start {
                 // nevis: in a word too wide for the row, a "/" or "?" that overflows it hangs past
-                // the edge (a row may not start with one, UAX #14 LB13), and the row breaks after it.
-                if candidate.is_none() && matches!(text.as_bytes()[index], b'/' | b'?') {
+                // the edge (a row may not start with one, UAX #14 LB13), and the row breaks after
+                // it. Half an em at most: a run of them ("//////") still wraps.
+                if candidate.is_none()
+                    && matches!(text.as_bytes()[index], b'/' | b'?')
+                    && x - row_start_x <= wrap_width + self.font_size / 2.
+                {
                     continue;
                 }
                 // When used line_clamp, we should limit the number of lines.
@@ -378,14 +382,14 @@ impl LineLayout {
     }
 }
 
-/// nevis: whether `index` comes right after a "/" or "?" of a URL or path and starts something
-/// else: a row may begin there when a word is too wide for one. UAX #14 allows a break after
-/// those two (not after a "." or ":" between letters, LB29), which GPUI's line segmenter does
-/// not report inside a URL. "https://" breaks after its second "/", not between the two.
+/// nevis: whether `index` comes right after a "/" or "?" of a URL or path and starts a letter
+/// or digit: a row may begin there when a word is too wide for one. UAX #14 allows a break
+/// after those two before a letter (not after a "." or ":" between letters, LB29, nor before a
+/// closing bracket or punctuation, LB13), which GPUI's line segmenter does not report inside a
+/// URL. "https://" breaks after its second "/", not between the two.
 fn follows_separator(text: &str, index: usize) -> bool {
-    let separator = |c: char| matches!(c, '/' | '?');
-    text[..index].chars().next_back().is_some_and(separator)
-        && text[index..].chars().next().is_some_and(|c| !separator(c) && !c.is_whitespace())
+    text[..index].chars().next_back().is_some_and(|c| matches!(c, '/' | '?'))
+        && text[index..].chars().next().is_some_and(char::is_alphanumeric)
 }
 
 /// A line of text that has been wrapped to fit a given width

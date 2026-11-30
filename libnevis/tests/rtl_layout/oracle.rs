@@ -57,6 +57,7 @@ pub fn cases() -> Vec<Case> {
         ("link para", LINK),
         ("mixed para", MIXED),
         ("punct para", PUNCT),
+        ("english link para", "See https://example.com/docs?id=42 for the details, then (a/b) and what?!"),
     ] {
         out.push(Case { name, text, wrap: None });
         for w in [90., 150., 333.] {
