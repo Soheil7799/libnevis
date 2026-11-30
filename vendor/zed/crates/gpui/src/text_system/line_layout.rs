@@ -269,6 +269,9 @@ impl LineLayout {
         let mut row_starts = SmallVec::<[usize; 1]>::new();
         let mut row_start_x = px(0.);
         let mut candidate = None;
+        // nevis: in a word too wide for a row (a URL, a path), the last place after a
+        // separator such as "/" or "." in this row, taken before cutting where the row overflows.
+        let mut separator = None;
         let mut x = px(0.);
         for &(index, advance) in clusters.iter() {
             let row_start = row_starts.last().copied().unwrap_or(0);
@@ -279,12 +282,25 @@ impl LineLayout {
             if index > row_start && break_indices.binary_search(&index).is_ok() {
                 candidate = Some((index, x - advance));
             }
+            if index > row_start && follows_separator(text, index) {
+                separator = Some((index, x - advance));
+            }
             if x - row_start_x > wrap_width && index > row_start {
+                // nevis: in a word too wide for the row, a "/" or "?" that overflows it hangs past
+                // the edge (a row may not start with one, UAX #14 LB13), and the row breaks after it.
+                if candidate.is_none() && matches!(text.as_bytes()[index], b'/' | b'?') {
+                    continue;
+                }
                 // When used line_clamp, we should limit the number of lines.
                 if max_lines.is_some_and(|max_lines| row_starts.len() + 1 >= max_lines) {
                     break;
                 }
-                let (start, start_x) = candidate.take().unwrap_or((index, x - advance));
+                let (start, start_x) = candidate
+                    .take()
+                    .or(separator)
+                    .unwrap_or((index, x - advance));
+                // One already passed stays if the new row holds it (it began at an earlier word).
+                separator = separator.filter(|&(index, _)| index > start);
                 row_starts.push(start);
                 row_start_x = start_x;
             }
@@ -353,6 +369,23 @@ impl LineLayout {
 
         Some((wrapped, boundaries))
     }
+
+    /// nevis: how many rows this line takes wrapped to `wrap_width`, as `wrap` breaks it
+    /// (one when it fits). `truncate_wrapped_line` counts the rows of its candidates with it.
+    pub(crate) fn wrapped_row_count(&self, text: &str, wrap_width: Pixels) -> usize {
+        self.wrap(text, wrap_width, None, &mut WrapScratch::default())
+            .map_or(1, |(_, boundaries)| boundaries.len() + 1)
+    }
+}
+
+/// nevis: whether `index` comes right after a "/" or "?" of a URL or path and starts something
+/// else: a row may begin there when a word is too wide for one. UAX #14 allows a break after
+/// those two (not after a "." or ":" between letters, LB29), which GPUI's line segmenter does
+/// not report inside a URL. "https://" breaks after its second "/", not between the two.
+fn follows_separator(text: &str, index: usize) -> bool {
+    let separator = |c: char| matches!(c, '/' | '?');
+    text[..index].chars().next_back().is_some_and(separator)
+        && text[index..].chars().next().is_some_and(|c| !separator(c) && !c.is_whitespace())
 }
 
 /// A line of text that has been wrapped to fit a given width

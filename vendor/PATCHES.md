@@ -165,9 +165,23 @@ nevis-only local edits, marked `// nevis:` (or `# nevis:`), not in loom's copy y
       line, width, affix, side and font runs, cleared at 256 entries), so a steady frame
       shapes nothing, and the probes reuse one text and run buffer.
 
-    Every other line (all left-to-right text) is truncated as before. Not done, marked
-    `shortcut:` in the code: Middle truncation and `truncate_wrapped_line` with more than one
-    line still sum isolated character widths for right-to-left text (they cut too early).
+    Every other line (all left-to-right text) is truncated as before.
+  - Middle truncation and clamps of more than one row (rtl-truncation, 2026-11-30; the Parley
+    spike found both cut too early: a two-row clamp lost most of a row, a middle cut left a
+    space before the "…"). `truncate_line` sends Middle through `truncate_line_shaped` too,
+    and `truncate_wrapped_line` sends End clamps of more than one row. Shared by all three:
+    - a cut is the two kept edges (`Kept`: the end of the part before the affix and the
+      start of the part after it); a middle cut keeps two thirds of the graphemes kept in
+      front, as the unshaped one gives the front two thirds of the width;
+    - a clamp's candidates are wrapped as `shape_text` wraps them: each hard line laid out
+      and wrapped by `LineLayout::wrap` (`wrapped_row_count`), and the rows counted;
+    - a middle cut also drops spaces after the affix.
+
+    The search probes about 17 candidates of a long text, each laid out whole, once per text
+    and width (then cached). cosmic-text's word cache keeps that cheap: a 40 KB Persian
+    message clamped to two rows took 26 ms in a release build, against 36 ms to lay it out
+    once cold. A bound on the candidates (the kept text no wider than the rows) took it only
+    to 23 ms, so there is none.
 
   Tested by `libnevis` `bidi::truncation`, in a headless window of truncating boxes with the
   bundled fonts. Each truncated box must show a grapheme-cut part of the title plus "…" on the
@@ -186,6 +200,19 @@ nevis-only local edits, marked `// nevis:` (or `# nevis:`), not in loom's copy y
   `an_english_title_ends_in_an_ellipsis_at_its_right` pins the left-to-right results (and the
   5 px "…") recorded with the unpatched code. Carry it to loom; upstream only with the
   maintainer's OK.
+  `tests/rtl_layout.rs` adds middle cuts and two-row clamps of Persian (tight: one more
+  character on the cut side does not fit); they fail without the change.
+
+- A word too wide for its row (rtl-truncation, 2026-11-30). `gpui/src/text_system/line_layout.rs`
+  `LineLayout::wrap` cut such a word (a URL) where the row overflowed, so a row could begin
+  with "/" (`ple.com` | `/docs?`), which UAX #14 forbids (LB13). Now, with no break
+  opportunity in the row, it breaks after the last "/" or "?" in it (UAX #14 allows a break
+  there; GPUI's line segmenter does not report one inside a URL), keeping one passed in the
+  row before when the new row holds it; and a "/" or "?" that overflows the row hangs past
+  its edge, so the row breaks after it. `https://example.com/docs?id=42` at 90 px wraps as
+  `https://` | `example.com/` | `docs?id=42`. Words with no "/" or "?" break as before.
+  Tested by `libnevis` `tests/rtl_layout.rs` (the link paragraph at 90 px), which fails
+  without it. Carry it to loom; upstream only with the maintainer's OK.
 
 ## cosmic-text 0.19.0, vendored with four local fixes (nevis only)
 

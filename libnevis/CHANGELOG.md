@@ -2,6 +2,12 @@
 
 libnevis follows semantic versioning from 0.1.0. Each API change gets an entry here.
 
+## Unreleased
+
+- Right-to-left text truncated in the middle, or clamped to more than one row, is measured
+  shaped: no longer cut too early, and no space left before the "…".
+- A URL or path too wide for its row breaks after a "/" or "?", not before one.
+
 ## 0.1.0 (2026-11-29)
 
 The first version: nevis's GPUI editor as a library.

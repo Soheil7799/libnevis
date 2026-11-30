@@ -65,3 +65,6 @@ cosmic-text = "0.19"
 gpui_wgpu = { path = "../vendor/zed/crates/gpui_wgpu" }
 # The headless platform the events test opens its window on (tests/events.rs).
 gpui_platform = { path = "../vendor/zed/crates/gpui_platform", default-features = false, features = ["font-kit", "wayland", "x11"] }
+# Parley spike, Phase 0 (tests/parley_spike): the reference the right-to-left cases are judged by.
+unicode-bidi = "0.3"
+unicode-linebreak = "0.1"
