@@ -2,7 +2,7 @@
 
 libnevis follows semantic versioning from 0.1.0. Each API change gets an entry here.
 
-## Unreleased
+## 0.1.1 (2026-11-30)
 
 - Right-to-left text truncated in the middle, or clamped to more than one row from the end
   or the start, is measured shaped: no longer cut too early or spilling into a hidden row, and
