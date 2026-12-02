@@ -68,6 +68,17 @@ pub trait Vault: Send + Sync + 'static {
     /// they are, not copied. Called on the UI thread: keep it cheap.
     fn root(&self, note: Option<&Path>) -> Option<PathBuf>;
 
+    /// Where `note` (`None`: a note with no file yet) keeps pasted and dropped files: a folder
+    /// of the vault (made on first use) and how a link from the vault's root starts there
+    /// (`"Attachments/"`, `""` for the root). Its links are then written from the root
+    /// (`![[Attachments/x.png]]`), never relative to the note or absolute, so they read the
+    /// same on every device. `None` (the default) keeps them in `attachments/` beside the note,
+    /// linked from it. `nevis_core::obsidian::attachment_folder` gives an Obsidian vault's
+    /// folder. Called on the UI thread: keep it cheap.
+    fn attachments(&self, _note: Option<&Path>) -> Option<(PathBuf, String)> {
+        None
+    }
+
     /// What links and tags complete from, for `note`'s vault. Read again each time a
     /// completion starts.
     fn listing(&self, note: Option<&Path>) -> Listing;

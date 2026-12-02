@@ -192,3 +192,88 @@ fn with_no_vault_links_complete_to_nothing_and_embeds_show_as_written() {
         cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
     });
 }
+
+/// A vault on disk whose host places attachments as loom does
+/// (`nevis_core::obsidian::attachment_folder`).
+struct OnDisk(PathBuf);
+
+impl Vault for OnDisk {
+    fn root(&self, _note: Option<&Path>) -> Option<PathBuf> {
+        Some(self.0.clone())
+    }
+    fn attachments(&self, _note: Option<&Path>) -> Option<(PathBuf, String)> {
+        Some(nevis_core::obsidian::attachment_folder(&self.0))
+    }
+    fn listing(&self, _note: Option<&Path>) -> Listing {
+        Listing::default()
+    }
+    fn resolve(&self, _link: &str, _note: Option<&Path>) -> Option<PathBuf> {
+        None
+    }
+    fn read(&self, _path: &Path) -> Option<String> {
+        None
+    }
+    fn backlinks(&self, _note: &Path, _text: &str) -> Vec<Linked> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn a_host_placed_attachment_folder_takes_pastes_and_drops_linked_from_the_vault_root() {
+    let base = std::env::temp_dir().join(format!("libnevis-vault-attachments-{}", std::process::id()));
+    std::fs::remove_dir_all(&base).ok();
+    let root = base.join("vault");
+    std::fs::create_dir_all(root.join(".obsidian")).unwrap();
+    std::fs::create_dir_all(root.join("Trips")).unwrap();
+    std::fs::write(root.join(".obsidian/app.json"), r#"{"attachmentFolderPath": "Files/Pics"}"#).unwrap();
+    std::fs::write(root.join("Trips/map.png"), "in the vault already").unwrap();
+    std::fs::write(base.join("outside report.txt"), "from outside").unwrap();
+    std::fs::create_dir_all(root.join("Files/Pics")).unwrap();
+    std::fs::write(root.join("Files/Pics/outside report.txt"), "taken").unwrap();
+    let note = root.join("Trips/Plan.md");
+    std::fs::write(&note, "").unwrap();
+    let (vault_root, outside) = (root.clone(), base.join("outside report.txt"));
+    let open = move |cx: &mut gpui::App| {
+        let style = Style::from_colors(gpui::white(), gpui::black(), gpui::blue());
+        let bounds = Bounds { origin: point(px(0.), px(0.)), size: size(px(800.), px(600.)) };
+        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
+        cx.open_window(options, |window, cx| {
+            cx.new(|cx| {
+                let mut editor = Editor::new(note, "", None, style, Options::default(), window, cx);
+                editor.set_vault(Some(Arc::new(OnDisk(vault_root))), cx);
+                editor
+            })
+        })
+        .unwrap()
+    };
+    let (map, root_for_test) = (root.join("Trips/map.png"), root.clone());
+    crate::headless(open, async move |window, cx| {
+        window
+            .update(cx, |editor, window, cx| {
+                let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, b"png bytes".to_vec());
+                assert!(editor.paste_attachment(&gpui::ClipboardItem::new_image(&image), window, cx));
+                let dropped = gpui::ExternalPaths([outside, map].into_iter().collect());
+                editor.drop_files(&dropped, window, cx);
+            })
+            .unwrap();
+        // The outside file is copied in the background, then linked.
+        let mut text = String::new();
+        for _ in 0..40 {
+            cx.background_executor().timer(Duration::from_millis(25)).await;
+            text = window.update(cx, |editor, _, _| editor.rope.to_string()).unwrap();
+            if text.contains("report") {
+                break;
+            }
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text:?}");
+        let pasted = lines[0].strip_prefix("![[Files/Pics/").and_then(|l| l.strip_suffix("]]")).expect(lines[0]);
+        assert!(pasted.starts_with("Pasted image ") && pasted.ends_with(".png"), "{pasted}");
+        assert_eq!(std::fs::read(root_for_test.join("Files/Pics").join(pasted)).unwrap(), b"png bytes");
+        // A vault file is linked where it is, from the root; an outside one copied under a free name.
+        assert_eq!(lines[1..], ["![[Trips/map.png]]", "[[Files/Pics/outside report 2.txt]]"]);
+        assert_eq!(std::fs::read_to_string(root_for_test.join("Files/Pics/outside report 2.txt")).unwrap(), "from outside");
+        assert_eq!(std::fs::read_to_string(root_for_test.join("Files/Pics/outside report.txt")).unwrap(), "taken");
+    });
+    std::fs::remove_dir_all(&base).ok();
+}

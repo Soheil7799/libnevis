@@ -74,13 +74,24 @@ pub fn relative(from: &Path, file: &Path) -> String {
     parts.join("/")
 }
 
+/// Whether the file at `path` is shown as a picture, by its extension.
+fn is_picture(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"].contains(&extension.to_lowercase().as_str()))
+}
+
 /// The Markdown for an attachment at `path`: a picture for an image, else a link by its name.
 pub fn file_link(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let picture = name
-        .rsplit_once('.')
-        .is_some_and(|(_, extension)| ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"].contains(&extension.to_lowercase().as_str()));
-    if picture { link(path) } else { format!("[{name}]({})", encode(path)) }
+    if is_picture(name) { link(path) } else { format!("[{name}]({})", encode(path)) }
+}
+
+/// The Obsidian link for the vault file at `path`, written from the vault's root
+/// (`Attachments/x.png`) so it reads the same on every device: an embed for a picture.
+/// shortcut: a name with `[`, `]`, `|` or `#` breaks the link (Obsidian refuses such names
+/// too); make the name free of them on copy if a host's files have them.
+pub fn vault_link(path: &str) -> String {
+    if is_picture(path) { format!("![[{path}]]") } else { format!("[[{path}]]") }
 }
 
 /// The Markdown for the image at `path` (relative to the note, or absolute), with spaces and
@@ -109,7 +120,7 @@ fn encode(path: &str) -> String {
 /// in `attachments/` beside it instead, and the names of those images, to move there.
 pub fn settle(text: &str, aside: &str) -> (String, Vec<String>) {
     let mut moved = Vec::new();
-    let settled = settle_with(text, aside, |name| {
+    let settled = settle_with(text, aside, None, |name| {
         moved.push(name.to_owned());
         Some(name.to_owned())
     });
@@ -117,10 +128,12 @@ pub fn settle(text: &str, aside: &str) -> (String, Vec<String>) {
 }
 
 /// `text` with each link to a file kept `aside` handed to `place`, which moves the file (named
-/// as the link says) beside the note and gives its name there; the link then points to it in
-/// `attachments/`. A link `place` gives no name for stays as it was, as does one whose name
-/// isn't a plain file name (a link typed or pasted with "../" must not move other files).
-pub fn settle_with(text: &str, aside: &str, mut place: impl FnMut(&str) -> Option<String>) -> String {
+/// as the link says) where the note keeps attachments and gives its name there. The link then
+/// points to it in `attachments/` beside the note, or, with a `vault` prefix (`"Attachments/"`,
+/// `""` for the root), becomes a link from the vault's root (`vault_link`), never an absolute
+/// one. A link `place` gives no name for stays as it was, as does one whose name isn't a plain
+/// file name (a link typed or pasted with "../" must not move other files).
+pub fn settle_with(text: &str, aside: &str, vault: Option<&str>, mut place: impl FnMut(&str) -> Option<String>) -> String {
     // As `link` wrote them: "](" and the encoded path, which has no ")" of its own.
     let (start, settled_start) = starts(aside);
     let mut settled = String::with_capacity(text.len());
@@ -130,12 +143,21 @@ pub fn settle_with(text: &str, aside: &str, mut place: impl FnMut(&str) -> Optio
         let Some(end) = after.find(')') else { break };
         let name = links::decode(&after[..end]);
         match Some(name).filter(|name| is_plain_name(name)).and_then(|name| place(&name)) {
-            Some(placed) => {
-                settled.push_str(&rest[..at]);
-                settled.push_str(settled_start);
-                settled.push_str(&encode(&placed));
-                settled.push(')');
-            }
+            Some(placed) => match vault {
+                // The whole link goes: "![" (a picture) or "[name" (`file_link`) opens it.
+                Some(prefix) => {
+                    let open = rest[..at].rfind('[').unwrap_or(at);
+                    let open = if rest[..open].ends_with('!') { open - 1 } else { open };
+                    settled.push_str(&rest[..open]);
+                    settled.push_str(&vault_link(&format!("{prefix}{placed}")));
+                }
+                None => {
+                    settled.push_str(&rest[..at]);
+                    settled.push_str(settled_start);
+                    settled.push_str(&encode(&placed));
+                    settled.push(')');
+                }
+            },
             None => settled.push_str(&rest[..at + start.len() + end + 1]),
         }
         rest = &after[end + 1..];
@@ -206,7 +228,7 @@ mod tests {
         let aside = "/s/attachments";
         let text = "![](/s/attachments/a.png) ![](/s/attachments/../../home/me/x.md) ![](/s/attachments/b%2Fc.png) ![](/s/attachments/gone.png)";
         let mut asked = Vec::new();
-        let settled = settle_with(text, aside, |name| {
+        let settled = settle_with(text, aside, None, |name| {
             asked.push(name.to_owned());
             (name == "a.png").then(|| "a 2.png".to_owned())
         });
@@ -215,5 +237,16 @@ mod tests {
         assert_eq!(settled, "![](attachments/a%202.png) ![](/s/attachments/../../home/me/x.md) ![](/s/attachments/b%2Fc.png) ![](/s/attachments/gone.png)");
         let (_, moved) = settle(text, aside);
         assert_eq!(moved, ["a.png", "gone.png"]);
+    }
+
+    #[test]
+    fn in_a_vault_settled_links_are_written_from_its_root_never_absolute() {
+        let aside = "/s/attachments";
+        let text = "a ![](/s/attachments/Pasted%20image.png) b [report.pdf](/s/attachments/report.pdf) c ![](/s/attachments/kept.png)\n";
+        let settled = settle_with(text, aside, Some("Files/Pics/"), |name| (name != "kept.png").then(|| name.replace(".png", " 2.png")));
+        assert_eq!(settled, "a ![[Files/Pics/Pasted image 2.png]] b [[Files/Pics/report.pdf]] c ![](/s/attachments/kept.png)\n");
+        // At the vault's root the prefix is empty.
+        assert_eq!(settle_with("![](/s/attachments/x.png)", aside, Some(""), |n| Some(n.to_owned())), "![[x.png]]");
+        assert_eq!(vault_link("Attachments/notes.txt"), "[[Attachments/notes.txt]]");
     }
 }

@@ -2,10 +2,60 @@
 //! highlights, comments, callouts and block ids.
 
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{Event, Tag};
 
 use crate::markdown;
+
+/// Where pasted and dropped files go in the vault at `root`, and how a link from the vault's
+/// root starts there: the folder `.obsidian/app.json` names as `attachmentFolderPath` ("/" is
+/// the root itself), else `Attachments/`, made on first use. Obsidian's per-note choices
+/// ("./", "./sub") and a path out of the vault fall back to `Attachments/` too: one folder per
+/// vault, linked the same from every note and device.
+pub fn attachment_folder(root: &Path) -> (PathBuf, String) {
+    let named = std::fs::read_to_string(root.join(".obsidian/app.json"))
+        .ok()
+        .and_then(|json| json_string(&json, "attachmentFolderPath"));
+    let folder = named.as_deref().map(|path| path.trim_matches('/'));
+    match folder {
+        Some("") if named.as_deref() == Some("/") => (root.to_path_buf(), String::new()),
+        Some(path)
+            if !path.is_empty()
+                && !path.starts_with('.')
+                && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..") =>
+        {
+            (root.join(path), format!("{path}/"))
+        }
+        _ => (root.join("Attachments"), "Attachments/".to_owned()),
+    }
+}
+
+/// The string value of `key` at any depth of the JSON `json`, its escapes read.
+/// shortcut: finds the first `"key":` anywhere, which a flat settings file like app.json
+/// allows; read it with a JSON parser if a nested key of that name ever comes first.
+fn json_string(json: &str, key: &str) -> Option<String> {
+    let quoted = format!("\"{key}\"");
+    let after = &json[json.find(&quoted)? + quoted.len()..];
+    let value = after.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = value.chars();
+    loop {
+        match chars.next()? {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                }
+                c => out.push(c),
+            },
+            c => out.push(c),
+        }
+    }
+}
 
 /// The tags in `text` (`#tag`, `#nested/tag`, `#کتاب`), as byte ranges with their `#`: after
 /// the start of a line or a space, letters, digits, `_`, `-` and `/`, at least one of them
@@ -315,6 +365,34 @@ fn code(text: &str) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachments_go_in_the_folder_the_vault_names_or_in_attachments() {
+        let base = std::env::temp_dir().join(format!("nevis-core-attachment-folder-{}", std::process::id()));
+        let vault = |name: &str, app: Option<&str>| {
+            let root = base.join(name);
+            std::fs::create_dir_all(root.join(".obsidian")).unwrap();
+            if let Some(app) = app {
+                std::fs::write(root.join(".obsidian/app.json"), app).unwrap();
+            }
+            root
+        };
+        let named = vault("named", Some("{\n  \"alwaysUpdateLinks\": true,\n  \"attachmentFolderPath\": \"Files/Pics\"\n}"));
+        assert_eq!(attachment_folder(&named), (named.join("Files/Pics"), "Files/Pics/".to_owned()));
+        let at_root = vault("root", Some(r#"{"attachmentFolderPath":"/"}"#));
+        assert_eq!(attachment_folder(&at_root), (at_root.clone(), String::new()));
+        let none = vault("none", None);
+        assert_eq!(attachment_folder(&none), (none.join("Attachments"), "Attachments/".to_owned()));
+        // Beside each note, a subfolder of it, out of the vault, unreadable: one folder instead.
+        for (n, value) in ["./", "./sub", "../elsewhere", "a/../../b", ""].iter().enumerate() {
+            let root = vault(&format!("fallback{n}"), Some(&format!(r#"{{"attachmentFolderPath": "{value}"}}"#)));
+            assert_eq!(attachment_folder(&root), (root.join("Attachments"), "Attachments/".to_owned()), "{value:?}");
+        }
+        let broken = vault("broken", Some("{not json"));
+        assert_eq!(attachment_folder(&broken).1, "Attachments/");
+        assert_eq!(json_string(r#"{"k": "a\"b\u00e9"}"#, "k").as_deref(), Some("a\"bé"));
+        std::fs::remove_dir_all(&base).ok();
+    }
 
     fn found<'t>(text: &'t str, ranges: &[Range<usize>]) -> Vec<&'t str> {
         ranges.iter().map(|range| &text[range.clone()]).collect()

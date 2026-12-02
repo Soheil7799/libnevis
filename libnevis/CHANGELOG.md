@@ -2,6 +2,18 @@
 
 libnevis follows semantic versioning from 0.1.0. Each API change gets an entry here.
 
+## 0.1.2 (unreleased)
+
+- `Vault::attachments(note)` (optional, `None` by default): the host names the folder pasted
+  and dropped files go in, and the link prefix from the vault's root. Those files are then
+  saved there under a free name and linked from the root (`![[Attachments/x.png]]`,
+  `[[Attachments/report.pdf]]`), never relative to the note or absolute; a file already in
+  the vault is linked from the root too, and an unsaved note's pictures kept aside move there
+  on its first save.
+- `nevis_core::obsidian::attachment_folder(root)`: one attachments folder per Obsidian vault,
+  from `.obsidian/app.json`'s `attachmentFolderPath` ("/" the root), else `Attachments/`.
+- `nevis_core::attachments::vault_link`, and `settle_with` takes the vault's link prefix.
+
 ## 0.1.1 (2026-11-30)
 
 - Right-to-left text truncated in the middle, or clamped to more than one row from the end
