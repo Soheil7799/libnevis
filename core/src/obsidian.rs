@@ -11,24 +11,27 @@ use crate::markdown;
 /// Where pasted and dropped files go in the vault at `root`, and how a link from the vault's
 /// root starts there: the folder `.obsidian/app.json` names as `attachmentFolderPath` ("/" is
 /// the root itself), else `Attachments/`, made on first use. Obsidian's per-note choices
-/// ("./", "./sub") and a path out of the vault fall back to `Attachments/` too: one folder per
-/// vault, linked the same from every note and device.
+/// ("./", "./sub") fall back to `Attachments/` too: one folder per vault, linked the same from
+/// every note and device. app.json syncs from other devices, so a value that could lead out of
+/// the vault (`..`, a drive or a backslash) or into a folder Obsidian hides (a name starting
+/// with ".") falls back as well. Reads app.json each time: a host on a slow disk keeps the
+/// answer (until the file's time changes).
 pub fn attachment_folder(root: &Path) -> (PathBuf, String) {
     let named = std::fs::read_to_string(root.join(".obsidian/app.json"))
         .ok()
         .and_then(|json| json_string(&json, "attachmentFolderPath"));
-    let folder = named.as_deref().map(|path| path.trim_matches('/'));
-    match folder {
-        Some("") if named.as_deref() == Some("/") => (root.to_path_buf(), String::new()),
-        Some(path)
-            if !path.is_empty()
-                && !path.starts_with('.')
-                && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..") =>
-        {
-            (root.join(path), format!("{path}/"))
-        }
-        _ => (root.join("Attachments"), "Attachments/".to_owned()),
+    let fallback = || (root.join("Attachments"), "Attachments/".to_owned());
+    let Some(named) = named.as_deref().map(str::trim) else { return fallback() };
+    if named == "/" {
+        return (root.to_path_buf(), String::new());
     }
+    let parts: Vec<&str> = named.split('/').map(str::trim).filter(|part| !part.is_empty()).collect();
+    let plain = |part: &&str| !part.starts_with('.') && !part.contains(['\\', ':']);
+    if named.starts_with('.') || parts.is_empty() || !parts.iter().all(plain) {
+        return fallback();
+    }
+    let path = parts.join("/");
+    (root.join(&path), format!("{path}/"))
 }
 
 /// The string value of `key` at any depth of the JSON `json`, its escapes read.
@@ -46,9 +49,23 @@ fn json_string(json: &str, key: &str) -> Option<String> {
             '\\' => match chars.next()? {
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
                 'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                    let unit = |chars: &mut std::str::Chars| u32::from_str_radix(&chars.take(4).collect::<String>(), 16).ok();
+                    let high = unit(&mut chars)?;
+                    // A character past U+FFFF comes as two units, "\ud83d\udcce".
+                    let code = if (0xD800..0xDC00).contains(&high) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let low = unit(&mut chars)?.checked_sub(0xDC00).filter(|low| *low < 0x400)?;
+                        0x10000 + ((high - 0xD800) << 10) + low
+                    } else {
+                        high
+                    };
+                    out.push(char::from_u32(code)?);
                 }
                 c => out.push(c),
             },
@@ -384,13 +401,17 @@ mod tests {
         let none = vault("none", None);
         assert_eq!(attachment_folder(&none), (none.join("Attachments"), "Attachments/".to_owned()));
         // Beside each note, a subfolder of it, out of the vault, unreadable: one folder instead.
-        for (n, value) in ["./", "./sub", "../elsewhere", "a/../../b", ""].iter().enumerate() {
+        for (n, value) in ["./", "./sub", "../elsewhere", "a/../../b", "", " ", "C:\\\\Notes", "Files\\\\Pics", ".assets"].iter().enumerate() {
             let root = vault(&format!("fallback{n}"), Some(&format!(r#"{{"attachmentFolderPath": "{value}"}}"#)));
             assert_eq!(attachment_folder(&root), (root.join("Attachments"), "Attachments/".to_owned()), "{value:?}");
         }
+        // Slashes and spaces round the parts go; a part's own spaces and letters stay.
+        let odd = vault("odd", Some(r#"{"attachmentFolderPath": " /Files//My Pics/ "}"#));
+        assert_eq!(attachment_folder(&odd), (odd.join("Files/My Pics"), "Files/My Pics/".to_owned()));
         let broken = vault("broken", Some("{not json"));
         assert_eq!(attachment_folder(&broken).1, "Attachments/");
         assert_eq!(json_string(r#"{"k": "a\"b\u00e9"}"#, "k").as_deref(), Some("a\"bé"));
+        assert_eq!(json_string(r#"{"k": "\ud83d\udcce Files\r"}"#, "k").as_deref(), Some("📎 Files\r"));
         std::fs::remove_dir_all(&base).ok();
     }
 

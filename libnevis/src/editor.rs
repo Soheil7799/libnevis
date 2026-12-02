@@ -1959,6 +1959,10 @@ impl Editor {
             );
             return false;
         }
+        // A picture whose move failed at the first save moves now, before the note is written.
+        if self.links_aside() {
+            self.settle_attachments(false, window, cx);
+        }
         let path = self.path.clone();
         let Some(stamp) = self.save_to(&path, window, cx) else { return false };
         self.disk = stamp;
@@ -2013,7 +2017,7 @@ impl Editor {
         if first {
             // Pasted images move beside the note now it has a folder; their links follow, saved
             // again.
-            self.settle_attachments(window, cx);
+            self.settle_attachments(true, window, cx);
             if self.is_modified() {
                 self.write(true, window, cx);
             }

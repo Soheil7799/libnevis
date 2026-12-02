@@ -4,15 +4,18 @@ libnevis follows semantic versioning from 0.1.0. Each API change gets an entry h
 
 ## 0.1.2 (unreleased)
 
-- `Vault::attachments(note)` (optional, `None` by default): the host names the folder pasted
-  and dropped files go in, and the link prefix from the vault's root. Those files are then
-  saved there under a free name and linked from the root (`![[Attachments/x.png]]`,
-  `[[Attachments/report.pdf]]`), never relative to the note or absolute; a file already in
-  the vault is linked from the root too, and an unsaved note's pictures kept aside move there
-  on its first save.
-- `nevis_core::obsidian::attachment_folder(root)`: one attachments folder per Obsidian vault,
-  from `.obsidian/app.json`'s `attachmentFolderPath` ("/" the root), else `Attachments/`.
-- `nevis_core::attachments::vault_link`, and `settle_with` takes the vault's link prefix.
+- `Vault::attachments(note) -> Option<vault::Attachments>` (optional, `None` by default): the
+  host names the folder of the vault that pasted and dropped files go in
+  (`Attachments::new`, or `Attachments::obsidian(root)` for an Obsidian vault). Those files
+  are then saved there under a free name a `[[link]]` can hold and linked from the vault's
+  root (`![[Attachments/x.png]]`, `[[Attachments/report.pdf]]`), never relative to the note
+  or absolute; a file already in the vault is linked from the root too. An unsaved note's
+  files kept aside move there on its first save, keeping the alt text or label typed on
+  their links, and at a later save if a move failed.
+- nevis-core: `obsidian::attachment_folder(root)` (one folder per Obsidian vault, from
+  `.obsidian/app.json`'s `attachmentFolderPath`, "/" the root, else `Attachments/`; a value
+  that could lead out of the vault or into a hidden folder falls back), `attachments::
+  settle_in_vault`, `vault_link`, `wiki_safe`, `wiki_safe_name` and `copy_in_named`.
 
 ## 0.1.1 (2026-11-30)
 

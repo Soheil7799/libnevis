@@ -10,7 +10,7 @@ use nevis_core::style::Block;
 
 use super::Editor;
 use crate::blocks::Drawing;
-use crate::vault::{Linked, Listing, Note, Vault};
+use crate::vault::{Attachments, Linked, Listing, Note, Vault};
 use crate::{Options, Style};
 
 /// Two notes, "Plans.md" (headings "Budget" and "Dates", tag "trip") and "Other.md".
@@ -193,16 +193,15 @@ fn with_no_vault_links_complete_to_nothing_and_embeds_show_as_written() {
     });
 }
 
-/// A vault on disk whose host places attachments as loom does
-/// (`nevis_core::obsidian::attachment_folder`).
+/// A vault on disk whose host places attachments in Obsidian's one folder.
 struct OnDisk(PathBuf);
 
 impl Vault for OnDisk {
     fn root(&self, _note: Option<&Path>) -> Option<PathBuf> {
         Some(self.0.clone())
     }
-    fn attachments(&self, _note: Option<&Path>) -> Option<(PathBuf, String)> {
-        Some(nevis_core::obsidian::attachment_folder(&self.0))
+    fn attachments(&self, _note: &Path) -> Option<Attachments> {
+        Some(Attachments::obsidian(&self.0))
     }
     fn listing(&self, _note: Option<&Path>) -> Listing {
         Listing::default()
@@ -228,11 +227,15 @@ fn a_host_placed_attachment_folder_takes_pastes_and_drops_linked_from_the_vault_
     std::fs::write(root.join(".obsidian/app.json"), r#"{"attachmentFolderPath": "Files/Pics"}"#).unwrap();
     std::fs::write(root.join("Trips/map.png"), "in the vault already").unwrap();
     std::fs::write(base.join("outside report.txt"), "from outside").unwrap();
+    std::fs::write(base.join("C# notes.txt"), "a name a link can't hold").unwrap();
+    std::fs::create_dir_all(root.join(".trash")).unwrap();
+    std::fs::write(root.join(".trash/old.png"), "hidden by Obsidian").unwrap();
     std::fs::create_dir_all(root.join("Files/Pics")).unwrap();
     std::fs::write(root.join("Files/Pics/outside report.txt"), "taken").unwrap();
     let note = root.join("Trips/Plan.md");
     std::fs::write(&note, "").unwrap();
-    let (vault_root, outside) = (root.clone(), base.join("outside report.txt"));
+    let (vault_root, outside, odd, trashed) =
+        (root.clone(), base.join("outside report.txt"), base.join("C# notes.txt"), root.join(".trash/old.png"));
     let open = move |cx: &mut gpui::App| {
         let style = Style::from_colors(gpui::white(), gpui::black(), gpui::blue());
         let bounds = Bounds { origin: point(px(0.), px(0.)), size: size(px(800.), px(600.)) };
@@ -252,7 +255,7 @@ fn a_host_placed_attachment_folder_takes_pastes_and_drops_linked_from_the_vault_
             .update(cx, |editor, window, cx| {
                 let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, b"png bytes".to_vec());
                 assert!(editor.paste_attachment(&gpui::ClipboardItem::new_image(&image), window, cx));
-                let dropped = gpui::ExternalPaths([outside, map].into_iter().collect());
+                let dropped = gpui::ExternalPaths([outside, map, odd, trashed].into_iter().collect());
                 editor.drop_files(&dropped, window, cx);
             })
             .unwrap();
@@ -261,17 +264,21 @@ fn a_host_placed_attachment_folder_takes_pastes_and_drops_linked_from_the_vault_
         for _ in 0..40 {
             cx.background_executor().timer(Duration::from_millis(25)).await;
             text = window.update(cx, |editor, _, _| editor.rope.to_string()).unwrap();
-            if text.contains("report") {
+            if text.lines().count() == 5 {
                 break;
             }
         }
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3, "{text:?}");
+        assert_eq!(lines.len(), 5, "{text:?}");
         let pasted = lines[0].strip_prefix("![[Files/Pics/").and_then(|l| l.strip_suffix("]]")).expect(lines[0]);
         assert!(pasted.starts_with("Pasted image ") && pasted.ends_with(".png"), "{pasted}");
         assert_eq!(std::fs::read(root_for_test.join("Files/Pics").join(pasted)).unwrap(), b"png bytes");
-        // A vault file is linked where it is, from the root; an outside one copied under a free name.
-        assert_eq!(lines[1..], ["![[Trips/map.png]]", "[[Files/Pics/outside report 2.txt]]"]);
+        // A vault file is linked where it is, from the root; the others are copied, under a free
+        // name a link can hold (one in ".trash" too: Obsidian doesn't see it there).
+        assert_eq!(
+            lines[1..],
+            ["![[Trips/map.png]]", "[[Files/Pics/outside report 2.txt]]", "[[Files/Pics/C- notes.txt]]", "![[Files/Pics/old.png]]"]
+        );
         assert_eq!(std::fs::read_to_string(root_for_test.join("Files/Pics/outside report 2.txt")).unwrap(), "from outside");
         assert_eq!(std::fs::read_to_string(root_for_test.join("Files/Pics/outside report.txt")).unwrap(), "taken");
     });

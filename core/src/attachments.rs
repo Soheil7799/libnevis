@@ -46,10 +46,19 @@ pub fn free(name: &str, taken: impl Fn(&str) -> bool) -> String {
 /// the copy can't be written (a part-written copy is removed).
 pub fn copy_in(file: &Path, folder: &Path) -> io::Result<String> {
     let own = file.file_name().ok_or_else(|| io::Error::other("not a file"))?.to_string_lossy().into_owned();
+    copy_in_named(file, folder, &own)
+}
+
+/// `copy_in`, under `own` (or a free name like it) instead of the file's own name.
+///
+/// # Errors
+///
+/// As `copy_in`'s.
+pub fn copy_in_named(file: &Path, folder: &Path, own: &str) -> io::Result<String> {
     fs::create_dir_all(folder)?;
     let mut source = fs::File::open(file)?;
     loop {
-        let name = free(&own, |name| folder.join(name).symlink_metadata().is_ok());
+        let name = free(own, |name| folder.join(name).symlink_metadata().is_ok());
         let path = folder.join(&name);
         let mut copy = match fs::File::options().write(true).create_new(true).open(&path) {
             Ok(copy) => copy,
@@ -87,11 +96,21 @@ pub fn file_link(path: &str) -> String {
 }
 
 /// The Obsidian link for the vault file at `path`, written from the vault's root
-/// (`Attachments/x.png`) so it reads the same on every device: an embed for a picture.
-/// shortcut: a name with `[`, `]`, `|` or `#` breaks the link (Obsidian refuses such names
-/// too); make the name free of them on copy if a host's files have them.
+/// (`Attachments/x.png`) so it reads the same on every device: an embed for a picture. `path`
+/// must be `wiki_safe`.
 pub fn vault_link(path: &str) -> String {
     if is_picture(path) { format!("![[{path}]]") } else { format!("[[{path}]]") }
+}
+
+/// Whether `path` can be written in a `[[link]]`: none of `[`, `]`, `|`, `#` and `^`, which end
+/// the link or start a heading, label or block in it (Obsidian refuses them in names too).
+pub fn wiki_safe(path: &str) -> bool {
+    !path.contains(['[', ']', '|', '#', '^'])
+}
+
+/// `name` with what isn't `wiki_safe` replaced by "-", for a file copied into a vault.
+pub fn wiki_safe_name(name: &str) -> String {
+    name.replace(['[', ']', '|', '#', '^'], "-")
 }
 
 /// The Markdown for the image at `path` (relative to the note, or absolute), with spaces and
@@ -120,7 +139,7 @@ fn encode(path: &str) -> String {
 /// in `attachments/` beside it instead, and the names of those images, to move there.
 pub fn settle(text: &str, aside: &str) -> (String, Vec<String>) {
     let mut moved = Vec::new();
-    let settled = settle_with(text, aside, None, |name| {
+    let settled = settle_with(text, aside, |name| {
         moved.push(name.to_owned());
         Some(name.to_owned())
     });
@@ -128,12 +147,10 @@ pub fn settle(text: &str, aside: &str) -> (String, Vec<String>) {
 }
 
 /// `text` with each link to a file kept `aside` handed to `place`, which moves the file (named
-/// as the link says) where the note keeps attachments and gives its name there. The link then
-/// points to it in `attachments/` beside the note, or, with a `vault` prefix (`"Attachments/"`,
-/// `""` for the root), becomes a link from the vault's root (`vault_link`), never an absolute
-/// one. A link `place` gives no name for stays as it was, as does one whose name isn't a plain
-/// file name (a link typed or pasted with "../" must not move other files).
-pub fn settle_with(text: &str, aside: &str, vault: Option<&str>, mut place: impl FnMut(&str) -> Option<String>) -> String {
+/// as the link says) beside the note and gives its name there; the link then points to it in
+/// `attachments/`. A link `place` gives no name for stays as it was, as does one whose name
+/// isn't a plain file name (a link typed or pasted with "../" must not move other files).
+pub fn settle_with(text: &str, aside: &str, mut place: impl FnMut(&str) -> Option<String>) -> String {
     // As `link` wrote them: "](" and the encoded path, which has no ")" of its own.
     let (start, settled_start) = starts(aside);
     let mut settled = String::with_capacity(text.len());
@@ -143,27 +160,67 @@ pub fn settle_with(text: &str, aside: &str, vault: Option<&str>, mut place: impl
         let Some(end) = after.find(')') else { break };
         let name = links::decode(&after[..end]);
         match Some(name).filter(|name| is_plain_name(name)).and_then(|name| place(&name)) {
-            Some(placed) => match vault {
-                // The whole link goes: "![" (a picture) or "[name" (`file_link`) opens it.
-                Some(prefix) => {
-                    let open = rest[..at].rfind('[').unwrap_or(at);
-                    let open = if rest[..open].ends_with('!') { open - 1 } else { open };
-                    settled.push_str(&rest[..open]);
-                    settled.push_str(&vault_link(&format!("{prefix}{placed}")));
-                }
-                None => {
-                    settled.push_str(&rest[..at]);
-                    settled.push_str(settled_start);
-                    settled.push_str(&encode(&placed));
-                    settled.push(')');
-                }
-            },
+            Some(placed) => {
+                settled.push_str(&rest[..at]);
+                settled.push_str(settled_start);
+                settled.push_str(&encode(&placed));
+                settled.push(')');
+            }
             None => settled.push_str(&rest[..at + start.len() + end + 1]),
         }
         rest = &after[end + 1..];
     }
     settled.push_str(rest);
     settled
+}
+
+/// `settle_with` for a note in a vault that keeps attachments in one folder: each link to a
+/// file kept `aside` that `place` moves (and names, `wiki_safe`) becomes a link from the
+/// vault's root, `prefix` (`"Attachments/"`, `""` for the root) and the name, never an
+/// absolute one: `![alt](…)` the embed `![[…|alt]]`, `[label](…)` the link `[[…|label]]` (no
+/// alt or label when it is the file's name, as `file_link` writes it). A link whose opening
+/// bracket isn't on its line stays.
+pub fn settle_in_vault(text: &str, aside: &str, prefix: &str, mut place: impl FnMut(&str) -> Option<String>) -> String {
+    let (start, _) = starts(aside);
+    let mut settled = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(&start) {
+        let after = &rest[at + start.len()..];
+        let Some(end) = after.find(')') else { break };
+        let name = links::decode(&after[..end]);
+        let open = opening_bracket(&rest[..at]);
+        let placed = open.and(Some(name)).filter(|name| is_plain_name(name)).and_then(|name| place(&name).map(|placed| (name, placed)));
+        match (open, placed) {
+            (Some(open), Some((name, placed))) => {
+                let embed = rest[..open].ends_with('!');
+                let label = &rest[open + 1..at];
+                settled.push_str(&rest[..if embed { open - 1 } else { open }]);
+                let path = format!("{prefix}{placed}");
+                let label = if label.is_empty() || label == name { String::new() } else { format!("|{label}") };
+                settled.push_str(&format!("{}[[{path}{label}]]", if embed { "!" } else { "" }));
+            }
+            _ => settled.push_str(&rest[..at + start.len() + end + 1]),
+        }
+        rest = &after[end + 1..];
+    }
+    settled.push_str(rest);
+    settled
+}
+
+/// Where the `[` opening a link's text starts, the text being what `before` ends with: brackets
+/// inside it are matched; `None` if a line break comes first.
+fn opening_bracket(before: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in before.char_indices().rev() {
+        match c {
+            '\n' => return None,
+            ']' => depth += 1,
+            '[' if depth == 0 => return Some(i),
+            '[' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A file name of its own, not a path: no "/", not "." or "..", not empty.
@@ -228,7 +285,7 @@ mod tests {
         let aside = "/s/attachments";
         let text = "![](/s/attachments/a.png) ![](/s/attachments/../../home/me/x.md) ![](/s/attachments/b%2Fc.png) ![](/s/attachments/gone.png)";
         let mut asked = Vec::new();
-        let settled = settle_with(text, aside, None, |name| {
+        let settled = settle_with(text, aside, |name| {
             asked.push(name.to_owned());
             (name == "a.png").then(|| "a 2.png".to_owned())
         });
@@ -243,10 +300,20 @@ mod tests {
     fn in_a_vault_settled_links_are_written_from_its_root_never_absolute() {
         let aside = "/s/attachments";
         let text = "a ![](/s/attachments/Pasted%20image.png) b [report.pdf](/s/attachments/report.pdf) c ![](/s/attachments/kept.png)\n";
-        let settled = settle_with(text, aside, Some("Files/Pics/"), |name| (name != "kept.png").then(|| name.replace(".png", " 2.png")));
+        let settled = settle_in_vault(text, aside, "Files/Pics/", |name| (name != "kept.png").then(|| name.replace(".png", " 2.png")));
         assert_eq!(settled, "a ![[Files/Pics/Pasted image 2.png]] b [[Files/Pics/report.pdf]] c ![](/s/attachments/kept.png)\n");
         // At the vault's root the prefix is empty.
-        assert_eq!(settle_with("![](/s/attachments/x.png)", aside, Some(""), |n| Some(n.to_owned())), "![[x.png]]");
+        assert_eq!(settle_in_vault("![](/s/attachments/x.png)", aside, "", |n| Some(n.to_owned())), "![[x.png]]");
         assert_eq!(vault_link("Attachments/notes.txt"), "[[Attachments/notes.txt]]");
+        // Alt text and a label of the user's stay; a link isn't made an embed, nor a "!" before
+        // one taken; brackets in a name are matched.
+        let same = |n: &str| Some(n.to_owned());
+        assert_eq!(settle_in_vault("![flow](/s/attachments/x.png)", aside, "A/", same), "![[A/x.png|flow]]");
+        assert_eq!(settle_in_vault("see [this](/s/attachments/x.png)", aside, "A/", same), "see [[A/x.png|this]]");
+        assert_eq!(settle_in_vault("Wow![r.pdf](/s/attachments/r.pdf)", aside, "A/", same), "Wow![[A/r.pdf]]");
+        let bracketed = "[Invoice [2026].pdf](/s/attachments/Invoice%20%5B2026%5D.pdf)";
+        assert_eq!(settle_in_vault(bracketed, aside, "A/", |_| Some("Invoice -2026-.pdf".to_owned())), "[[A/Invoice -2026-.pdf]]");
+        assert!(wiki_safe("Attachments/x y.png") && !wiki_safe("C# notes.pdf"));
+        assert_eq!(wiki_safe_name("C# [draft]|v^2.pdf"), "C- -draft--v-2.pdf");
     }
 }

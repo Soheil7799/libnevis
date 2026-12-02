@@ -34,6 +34,35 @@ pub struct Linked {
     pub lines: Vec<String>,
 }
 
+/// The folder of a vault that pasted and dropped files go in, and the start of a link to one
+/// there from the vault's root (`Vault::attachments`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Attachments {
+    /// The folder, made on first use.
+    pub folder: PathBuf,
+    /// Its path from the vault's root with a "/" after it (`"Files/Pics/"`), or `""` for the
+    /// root itself.
+    pub prefix: String,
+}
+
+impl Attachments {
+    /// `folder`, whose path from the vault's root is `from_root` (`"Files/Pics"`, `""` for the
+    /// root; slashes round it don't matter).
+    pub fn new(folder: PathBuf, from_root: &str) -> Attachments {
+        let path = from_root.trim_matches('/');
+        let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
+        Attachments { folder, prefix }
+    }
+
+    /// An Obsidian vault's one attachments folder (`nevis_core::obsidian::attachment_folder`).
+    /// Reads `.obsidian/app.json`: a host on a slow disk keeps the answer.
+    pub fn obsidian(root: &Path) -> Attachments {
+        let (folder, prefix) = nevis_core::obsidian::attachment_folder(root);
+        Attachments::new(folder, &prefix)
+    }
+}
+
 /// The notes a host keeps, as the editor asks about them. Every method gets the note asking
 /// (`note`, `None` for one not saved yet) and may block on disk or a network: `listing`,
 /// `resolve` and `backlinks` are only called off the UI thread, hence `Send + Sync`.
@@ -68,14 +97,14 @@ pub trait Vault: Send + Sync + 'static {
     /// they are, not copied. Called on the UI thread: keep it cheap.
     fn root(&self, note: Option<&Path>) -> Option<PathBuf>;
 
-    /// Where `note` (`None`: a note with no file yet) keeps pasted and dropped files: a folder
-    /// of the vault (made on first use) and how a link from the vault's root starts there
-    /// (`"Attachments/"`, `""` for the root). Its links are then written from the root
-    /// (`![[Attachments/x.png]]`), never relative to the note or absolute, so they read the
-    /// same on every device. `None` (the default) keeps them in `attachments/` beside the note,
-    /// linked from it. `nevis_core::obsidian::attachment_folder` gives an Obsidian vault's
-    /// folder. Called on the UI thread: keep it cheap.
-    fn attachments(&self, _note: Option<&Path>) -> Option<(PathBuf, String)> {
+    /// Where the note at `note` keeps pasted and dropped files, if the host places them
+    /// (`Attachments::obsidian` gives an Obsidian vault's folder). They are then saved there
+    /// under a free name and linked from the vault's root (`![[Attachments/x.png]]`), never
+    /// relative to the note or absolute, so they read the same on every device. `None` (the
+    /// default) keeps them in `attachments/` beside the note, linked from it. A note with no
+    /// file yet keeps them aside, as with `None`, until its first save moves them here. Called
+    /// on the UI thread at each paste, drop and save that moves files: keep it cheap.
+    fn attachments(&self, _note: &Path) -> Option<Attachments> {
         None
     }
 
