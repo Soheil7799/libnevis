@@ -2,7 +2,7 @@
 
 libnevis follows semantic versioning from 0.1.0. Each API change gets an entry here.
 
-## 0.1.2 (unreleased)
+## 0.1.2 (2026-12-02)
 
 - `Vault::attachments(note) -> Option<vault::Attachments>` (optional, `None` by default): the
   host names the folder of the vault that pasted and dropped files go in
