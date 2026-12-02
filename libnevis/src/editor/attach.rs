@@ -34,9 +34,22 @@ fn changed(old: &str, new: &str) -> (usize, usize, usize) {
 /// be replaced.
 /// With a `vault` prefix the links are written from the vault's root (`Vault::attachments`)
 /// and the files named `wiki_safe`. A linked file no longer aside is a failure too.
-fn settle_into(text: &str, aside: &Path, aside_text: &str, folder: &Path, vault: Option<&str>) -> (String, Option<String>) {
+/// `only`: just those files (the ones whose move failed before), so a later save never takes
+/// a file another note keeps aside. Also the names not moved.
+fn settle_into(
+    text: &str,
+    aside: &Path,
+    aside_text: &str,
+    folder: &Path,
+    vault: Option<&str>,
+    only: Option<&[String]>,
+) -> (String, Option<String>, Vec<String>) {
     let mut failed = None;
+    let mut unmoved = Vec::new();
     let mut place = |name: &str| {
+        if only.is_some_and(|only| !only.iter().any(|n| n == name)) {
+            return None;
+        }
         let from = aside.join(name);
         if !std::fs::symlink_metadata(&from).is_ok_and(|meta| meta.is_file()) {
             failed.get_or_insert(format!("{name} is no longer in {}", aside.display()));
@@ -51,6 +64,7 @@ fn settle_into(text: &str, aside: &Path, aside_text: &str, folder: &Path, vault:
             Ok(placed) => Some(placed),
             Err(err) => {
                 failed.get_or_insert(format!("{err} ({})", from.display()));
+                unmoved.push(name.to_owned());
                 None
             }
         }
@@ -59,7 +73,7 @@ fn settle_into(text: &str, aside: &Path, aside_text: &str, folder: &Path, vault:
         Some(prefix) => attachments::settle_in_vault(text, aside_text, prefix, &mut place),
         None => attachments::settle_with(text, aside_text, &mut place),
     };
-    (settled, failed)
+    (settled, failed, unmoved)
 }
 
 /// Where a note keeps its attachments, and how it links to one there.
@@ -105,7 +119,8 @@ impl Editor {
     /// moves them), else the host's folder for its vault if it names one, else beside it.
     fn attachment_place(&self) -> Place {
         let Some(note) = self.note_path() else { return Place::Aside(attachments::aside()) };
-        match self.vault.as_ref().and_then(|vault| vault.attachments(note)) {
+        // A folder a `[[link]]` can't name would break every link into it: beside the note.
+        match self.vault.as_ref().and_then(|vault| vault.attachments(note)).filter(|place| attachments::wiki_safe(&place.prefix)) {
             Some(place) => Place::Vault(place),
             None => Place::Beside(self.folder().join("attachments")),
         }
@@ -134,15 +149,27 @@ impl Editor {
         };
         let place = self.attachment_place();
         let folder = place.folder();
-        let taken = |name: &str| folder.join(name).exists();
-        let png = attachments::name(crate::clock::local(0), taken);
-        let name = match image.format.extension() {
-            "png" => png,
-            extension => attachments::free(&format!("{}.{extension}", png.trim_end_matches(".png")), taken),
-        };
-        let saved = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(folder.join(&name), &image.bytes));
+        // Never written through a name already there, a dangling link included: a new file.
+        let taken = |name: &str| folder.join(name).symlink_metadata().is_ok();
+        let saved = std::fs::create_dir_all(folder).and_then(|()| loop {
+            let png = attachments::name(crate::clock::local(0), taken);
+            let name = match image.format.extension() {
+                "png" => png,
+                extension => attachments::free(&format!("{}.{extension}", png.trim_end_matches(".png")), taken),
+            };
+            let path = folder.join(&name);
+            match std::fs::File::options().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    break std::io::Write::write_all(&mut file, &image.bytes).map(|()| name).inspect_err(|_| {
+                        std::fs::remove_file(&path).ok();
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => break Err(err),
+            }
+        });
         match saved {
-            Ok(()) => {
+            Ok(name) => {
                 let link = place.picture_link(&name);
                 self.insert_on_own_lines(&[link], window, cx);
             }
@@ -173,7 +200,8 @@ impl Editor {
         for file in dropped.paths().iter().filter(|path| path.is_file()) {
             if let (Some(vault), Some(note_folder), Ok(file)) = (&vault, &note_folder, file.canonicalize())
                 && let Ok(inside) = file.strip_prefix(vault)
-                && !inside.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
+                && !(matches!(place, Place::Vault(_))
+                    && inside.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.')))
             {
                 let from_root = attachments::relative(vault, &file);
                 links.push(if matches!(place, Place::Vault(_)) && attachments::wiki_safe(&from_root) {
@@ -222,26 +250,23 @@ impl Editor {
     /// The note was saved for the first time (it is at `self.path` now): the attachments kept
     /// aside move where it keeps attachments (beside it, into `attachments/`, or the vault's
     /// folder), and its links to them follow, never left absolute when the move works.
-    /// Settled again at each later save while a link aside is left (a move failed): told only
-    /// when `tell`, so a lasting failure isn't shown at every save.
-    pub(super) fn settle_attachments(&mut self, tell: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// `retry`: a later save, moving only the files whose move failed before (`unsettled`),
+    /// told about nothing, so a lasting failure isn't shown at every save.
+    pub(super) fn settle_attachments(&mut self, retry: bool, window: &mut Window, cx: &mut Context<Self>) {
         let aside = attachments::aside();
         let Some(aside_text) = aside.to_str() else { return };
         let (folder, vault) = match self.attachment_place() {
             Place::Vault(place) => (place.folder, Some(place.prefix)),
             _ => (self.folder().join("attachments"), None),
         };
-        let (settled, failed) = settle_into(&self.rope.to_string(), &aside, aside_text, &folder, vault.as_deref());
-        if let Some(detail) = failed.filter(|_| tell) {
+        let only = retry.then(|| std::mem::take(&mut self.unsettled));
+        let (settled, failed, unmoved) =
+            settle_into(&self.rope.to_string(), &aside, aside_text, &folder, vault.as_deref(), only.as_deref());
+        self.unsettled = unmoved;
+        if let Some(detail) = failed.filter(|_| !retry) {
             self.alert("Some pasted images stay where they were", &detail, window, cx);
         }
         self.replace_changed(&settled, window, cx);
-    }
-
-    /// Whether the text still links a file kept aside (cheap: one search).
-    pub(super) fn links_aside(&self) -> bool {
-        let aside = attachments::aside();
-        aside.to_str().is_some_and(|aside| self.rope.to_string().contains(&attachments::starts(aside).0))
     }
 
     /// The whole text becomes `new`, as one undo step changing only what differs; the caret
@@ -286,7 +311,8 @@ mod tests {
         fs::write(root.join("secret.md"), "not an attachment").unwrap();
         let a = aside.to_str().unwrap();
         let text = format!("![]({a}/a.png) ![]({a}/../../secret.md) ![]({a}/missing.png)");
-        let (settled, failed) = settle_into(&text, &aside, a, &folder, None);
+        let (settled, failed, unmoved) = settle_into(&text, &aside, a, &folder, None, None);
+        assert!(unmoved.is_empty());
         assert_eq!(settled, format!("![](attachments/a%202.png) ![]({a}/../../secret.md) ![]({a}/missing.png)"));
         // A linked file gone from aside keeps its link, and is told.
         assert!(failed.is_some_and(|failed| failed.starts_with("missing.png is no longer in ")));
@@ -305,9 +331,16 @@ mod tests {
         fs::write(aside.join("Pasted image.png"), "new").unwrap();
         let a = aside.to_str().unwrap();
         let text = format!("x\n![]({a}/Pasted%20image.png)\n");
-        let (settled, failed) = settle_into(&text, &aside, a, &folder, Some("Attachments/"));
+        let (settled, failed, _) = settle_into(&text, &aside, a, &folder, Some("Attachments/"), None);
         assert_eq!((settled.as_str(), failed), ("x\n![[Attachments/Pasted image.png]]\n", None));
         assert_eq!(fs::read_to_string(folder.join("Pasted image.png")).unwrap(), "new");
+        // A later save retries only its own failed moves: another note's file stays aside.
+        fs::write(aside.join("theirs.png"), "another note's").unwrap();
+        let text = format!("![]({a}/theirs.png)");
+        let only = ["mine.png".to_owned()];
+        let (settled, failed, _) = settle_into(&text, &aside, a, &folder, Some("Attachments/"), Some(&only));
+        assert_eq!((settled, failed), (text, None));
+        assert!(aside.join("theirs.png").exists());
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -13,8 +13,8 @@ use crate::markdown;
 /// the root itself), else `Attachments/`, made on first use. Obsidian's per-note choices
 /// ("./", "./sub") fall back to `Attachments/` too: one folder per vault, linked the same from
 /// every note and device. app.json syncs from other devices, so a value that could lead out of
-/// the vault (`..`, a drive or a backslash) or into a folder Obsidian hides (a name starting
-/// with ".") falls back as well. Reads app.json each time: a host on a slow disk keeps the
+/// the vault (`..`, a drive or a backslash), into a folder Obsidian hides (a name starting
+/// with ".") or that a `[[link]]` can't name (`#`, `|`, brackets) falls back as well. Reads app.json each time: a host on a slow disk keeps the
 /// answer (until the file's time changes).
 pub fn attachment_folder(root: &Path) -> (PathBuf, String) {
     let named = std::fs::read_to_string(root.join(".obsidian/app.json"))
@@ -25,8 +25,9 @@ pub fn attachment_folder(root: &Path) -> (PathBuf, String) {
     if named == "/" {
         return (root.to_path_buf(), String::new());
     }
-    let parts: Vec<&str> = named.split('/').map(str::trim).filter(|part| !part.is_empty()).collect();
-    let plain = |part: &&str| !part.starts_with('.') && !part.contains(['\\', ':']);
+    let parts: Vec<&str> = named.split('/').filter(|part| !part.is_empty()).collect();
+    // A part a `[[link]]` can't hold (`#`, `|`, brackets) would break every link into it.
+    let plain = |part: &&str| !part.starts_with('.') && !part.contains(['\\', ':']) && crate::attachments::wiki_safe(part);
     if named.starts_with('.') || parts.is_empty() || !parts.iter().all(plain) {
         return fallback();
     }
@@ -401,13 +402,13 @@ mod tests {
         let none = vault("none", None);
         assert_eq!(attachment_folder(&none), (none.join("Attachments"), "Attachments/".to_owned()));
         // Beside each note, a subfolder of it, out of the vault, unreadable: one folder instead.
-        for (n, value) in ["./", "./sub", "../elsewhere", "a/../../b", "", " ", "C:\\\\Notes", "Files\\\\Pics", ".assets"].iter().enumerate() {
+        for (n, value) in ["./", "./sub", "../elsewhere", "a/../../b", "", " ", "C:\\\\Notes", "Files\\\\Pics", ".assets", "C# Files"].iter().enumerate() {
             let root = vault(&format!("fallback{n}"), Some(&format!(r#"{{"attachmentFolderPath": "{value}"}}"#)));
             assert_eq!(attachment_folder(&root), (root.join("Attachments"), "Attachments/".to_owned()), "{value:?}");
         }
-        // Slashes and spaces round the parts go; a part's own spaces and letters stay.
-        let odd = vault("odd", Some(r#"{"attachmentFolderPath": " /Files//My Pics/ "}"#));
-        assert_eq!(attachment_folder(&odd), (odd.join("Files/My Pics"), "Files/My Pics/".to_owned()));
+        // Spaces round the value and extra slashes go; a part's own spaces stay.
+        let odd = vault("odd", Some(r#"{"attachmentFolderPath": " /Files//My Pics /"}"#));
+        assert_eq!(attachment_folder(&odd), (odd.join("Files/My Pics "), "Files/My Pics /".to_owned()));
         let broken = vault("broken", Some("{not json"));
         assert_eq!(attachment_folder(&broken).1, "Attachments/");
         assert_eq!(json_string(r#"{"k": "a\"b\u00e9"}"#, "k").as_deref(), Some("a\"bé"));

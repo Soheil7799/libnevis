@@ -196,7 +196,11 @@ pub fn settle_in_vault(text: &str, aside: &str, prefix: &str, mut place: impl Fn
                 let label = &rest[open + 1..at];
                 settled.push_str(&rest[..if embed { open - 1 } else { open }]);
                 let path = format!("{prefix}{placed}");
-                let label = if label.is_empty() || label == name { String::new() } else { format!("|{label}") };
+                // A label a link can't hold, or one Obsidian would read as a size ("300",
+                // "300x200"), goes: the link matters more.
+                let size = !label.is_empty() && label.split('x').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                let keep = !label.is_empty() && label != name && wiki_safe(label) && !size;
+                let label = if keep { format!("|{label}") } else { String::new() };
                 settled.push_str(&format!("{}[[{path}{label}]]", if embed { "!" } else { "" }));
             }
             _ => settled.push_str(&rest[..at + start.len() + end + 1]),
@@ -208,10 +212,13 @@ pub fn settle_in_vault(text: &str, aside: &str, prefix: &str, mut place: impl Fn
 }
 
 /// Where the `[` opening a link's text starts, the text being what `before` ends with: brackets
-/// inside it are matched; `None` if a line break comes first.
+/// inside it are matched, escaped ones (`\[`) skipped; `None` if a line break comes first.
 fn opening_bracket(before: &str) -> Option<usize> {
     let mut depth = 0usize;
     for (i, c) in before.char_indices().rev() {
+        if matches!(c, '[' | ']') && before[..i].ends_with('\\') {
+            continue;
+        }
         match c {
             '\n' => return None,
             ']' => depth += 1,
@@ -313,6 +320,10 @@ mod tests {
         assert_eq!(settle_in_vault("Wow![r.pdf](/s/attachments/r.pdf)", aside, "A/", same), "Wow![[A/r.pdf]]");
         let bracketed = "[Invoice [2026].pdf](/s/attachments/Invoice%20%5B2026%5D.pdf)";
         assert_eq!(settle_in_vault(bracketed, aside, "A/", |_| Some("Invoice -2026-.pdf".to_owned())), "[[A/Invoice -2026-.pdf]]");
+        // A label that is a size, or that a link can't hold, goes; escaped brackets are text.
+        assert_eq!(settle_in_vault("![300](/s/attachments/x.png)", aside, "A/", same), "![[A/x.png]]");
+        assert_eq!(settle_in_vault("[a|b](/s/attachments/r.pdf)", aside, "A/", same), "[[A/r.pdf]]");
+        assert_eq!(settle_in_vault(r"[a \] b](/s/attachments/r.pdf)", aside, "A/", same), "[[A/r.pdf]]");
         assert!(wiki_safe("Attachments/x y.png") && !wiki_safe("C# notes.pdf"));
         assert_eq!(wiki_safe_name("C# [draft]|v^2.pdf"), "C- -draft--v-2.pdf");
     }

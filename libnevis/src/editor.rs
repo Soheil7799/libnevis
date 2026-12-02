@@ -450,6 +450,8 @@ pub struct Editor {
     /// shown as written), the pictures by file, formulas by LaTeX and size; and where each
     /// checkbox was last drawn, with its "[ ]".
     drawings: RefCell<Drawings>,
+    /// The files kept aside whose move failed at the note's first save, tried again at each save.
+    unsettled: Vec<String>,
     pictures: RefCell<HashMap<PathBuf, Picture>>,
     picture_wait: Option<Task<()>>,
     formulas: RefCell<HashMap<(String, u32), Rc<Formula>>>,
@@ -564,6 +566,7 @@ impl Editor {
             complete: complete::CompleteState::default(),
             vault: None,
             drawings: RefCell::default(),
+            unsettled: Vec::new(),
             pictures: RefCell::default(),
             picture_wait: None,
             formulas: RefCell::default(),
@@ -1959,9 +1962,9 @@ impl Editor {
             );
             return false;
         }
-        // A picture whose move failed at the first save moves now, before the note is written.
-        if self.links_aside() {
-            self.settle_attachments(false, window, cx);
+        // A file whose move failed at the first save moves now, before the note is written.
+        if !self.unsettled.is_empty() {
+            self.settle_attachments(true, window, cx);
         }
         let path = self.path.clone();
         let Some(stamp) = self.save_to(&path, window, cx) else { return false };
@@ -2017,7 +2020,7 @@ impl Editor {
         if first {
             // Pasted images move beside the note now it has a folder; their links follow, saved
             // again.
-            self.settle_attachments(true, window, cx);
+            self.settle_attachments(false, window, cx);
             if self.is_modified() {
                 self.write(true, window, cx);
             }
