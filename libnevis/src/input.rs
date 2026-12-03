@@ -70,7 +70,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
+    AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, GlobalElementId, Hsla, Image, LayoutId,
     Div, MouseButton, MouseDownEvent, MouseMoveEvent, PaintQuad, Pixels, Point, ScrollEvent, SharedString, Size, Stateful, TextAlign,
     TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative,
@@ -85,7 +85,7 @@ use crate::lines::Lines;
 use crate::motion::{self, Goal};
 use crate::scrollbar::{self, ScrollbarHandle};
 use crate::theme::{Style, hsla};
-use crate::{a11y, aids, bidi, fonts, words};
+use crate::{MenuItem, a11y, aids, bidi, fonts, menu, words};
 
 actions!(
     libnevis,
@@ -157,6 +157,16 @@ actions!(
         /// Opens the system's character palette (emoji and symbols), where the platform has
         /// one: macOS's. GPUI's Linux platforms have none yet, so there it does nothing.
         InputShowCharacterPalette,
+        /// Opens the input's menu (Undo, Redo, Cut, Copy, Paste, Select All) at the caret.
+        InputContextMenu,
+        /// The menu row above that can run.
+        InputMenuUp,
+        /// The menu row below that can run.
+        InputMenuDown,
+        /// Runs the chosen menu row.
+        InputMenuPick,
+        /// Closes the menu.
+        InputMenuClose,
     ]
 );
 
@@ -283,7 +293,31 @@ pub struct Input {
     /// This frame's text runs for a screen reader: built in `render`, placed on screen in
     /// `prepaint`, pushed after it, and read by the selection action.
     a11y: Rc<RefCell<Option<a11y::TextRuns>>>,
+    /// The host's own rows after the editing ones in the right-click menu.
+    menu_items: Vec<MenuItem>,
+    menu: Option<OpenMenu>,
 }
+
+/// The right-click menu while it shows.
+struct OpenMenu {
+    /// Where it opens, in the window; towards the left in right-to-left text.
+    at: Point<Pixels>,
+    rtl: bool,
+    /// The row the keyboard is on.
+    chosen: usize,
+    /// The clipboard held text or pictures when it opened (read once, not every frame).
+    can_paste: bool,
+}
+
+/// The menu's editing rows: label, action, group.
+const MENU_EDITING: [(&str, &str, u8); 6] = [
+    ("Undo", "libnevis::InputUndo", 0),
+    ("Redo", "libnevis::InputRedo", 0),
+    ("Cut", "libnevis::InputCut", 1),
+    ("Copy", "libnevis::InputCopy", 1),
+    ("Paste", "libnevis::InputPaste", 1),
+    ("Select All", "libnevis::InputSelectAll", 2),
+];
 
 impl EventEmitter<InputEvent> for Input {}
 
@@ -335,7 +369,18 @@ impl Input {
             selection_stale: false,
             caret: Caret::new(cx),
             a11y: Rc::default(),
+            menu_items: Vec::new(),
+            menu: None,
         }
+    }
+
+    /// The host's own rows in the right-click menu, after Undo, Redo, Cut, Copy, Paste and
+    /// Select All (groups 0 to 2; a line is drawn between two groups). A row dispatches its
+    /// action from the input, so the host handles it on an element around it. None unless set.
+    #[must_use]
+    pub fn menu_items(mut self, items: Vec<MenuItem>) -> Self {
+        self.menu_items = items;
+        self
     }
 
     /// What a screen reader calls it ("Message", "Find").
@@ -522,6 +567,8 @@ impl Input {
     fn changed(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.row_end = None;
+        // Its rows were for the text as it was.
+        self.menu = None;
     }
 
     /// `text` as this input holds it: Windows and old Mac line breaks as `\n`, and in one line
@@ -540,6 +587,8 @@ impl Input {
 
     /// A caret move: ends the undo step and, unless it is ↑ ↓, forgets the goal.
     fn moved(&mut self) {
+        // The menu's rows (Cut, Copy) were for the selection as it was.
+        self.menu = None;
         self.history.seal();
         self.row_end = None;
         if !std::mem::take(&mut self.keep_goal) {
@@ -936,6 +985,113 @@ impl Input {
         self.edit(at..at, &text, Intent::Atomic, cx);
     }
 
+    /// Right-click: the input takes the focus, the caret goes where it is clicked unless that
+    /// is inside the selection, and the menu opens at the pointer.
+    fn context_click(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        window.focus(&self.focus, cx);
+        if let Some(at) = self.index_at(e.position)
+            && (self.sel.is_empty() || !(self.sel.start..=self.sel.end).contains(&at))
+        {
+            self.end_composition();
+            self.place(at, false, cx);
+        }
+        self.open_menu(e.position, cx);
+    }
+
+    /// Shift+F10 / Menu: the menu under the caret.
+    fn context_key(&mut self, _: &InputContextMenu, window: &mut Window, cx: &mut Context<Self>) {
+        let at = match self.laid_out() {
+            Some(laid) => laid.origin + laid.lines.caret(self.cursor()) + point(px(0.), window.line_height()),
+            // Not laid out for this text yet: under the input's first row, as near as can be.
+            None => self.scroll.0.borrow().viewport.origin + point(px(0.), window.line_height()),
+        };
+        self.open_menu(at, cx);
+    }
+
+    fn open_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        // shortcut: read whole and on the UI thread (a hung clipboard owner stalls it up to GPUI's
+        // read timeout); GPUI has no "what types does the clipboard hold" call yet.
+        let can_paste = cx.read_from_clipboard().is_some_and(|item| {
+            item.text().is_some_and(|text| !text.is_empty())
+                || item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_)))
+        });
+        self.menu = Some(OpenMenu { at, rtl: self.rtl(), chosen: 0, can_paste });
+        self.menu_move_to_first();
+        cx.notify();
+    }
+
+    /// The keyboard on the first row that can run.
+    fn menu_move_to_first(&mut self) {
+        let enabled: Vec<bool> = self.menu_rows().iter().map(|(_, on)| *on).collect();
+        if let Some(menu) = &mut self.menu {
+            menu.chosen = menu::first(&enabled);
+        }
+    }
+
+    /// The open menu's rows and whether each can run now; none while it is closed.
+    fn menu_rows(&self) -> Vec<(MenuItem, bool)> {
+        let Some(menu) = &self.menu else { return Vec::new() };
+        let editing = MENU_EDITING.iter().map(|&(label, action, group)| {
+            let on = match action {
+                "libnevis::InputUndo" => self.marked.is_none() && self.history.can_undo(),
+                "libnevis::InputRedo" => self.marked.is_none() && self.history.can_redo(),
+                "libnevis::InputCut" | "libnevis::InputCopy" => !self.sel.is_empty(),
+                "libnevis::InputPaste" => menu.can_paste,
+                _ => !self.text.is_empty(),
+            };
+            (MenuItem::new(label, action, group), on)
+        });
+        editing.chain(self.menu_items.iter().cloned().map(|item| (item, true))).collect()
+    }
+
+    fn menu_move(&mut self, down: bool, cx: &mut Context<Self>) {
+        let enabled: Vec<bool> = self.menu_rows().iter().map(|(_, on)| *on).collect();
+        if let Some(menu) = &mut self.menu {
+            menu.chosen = menu::step(&enabled, menu.chosen, down);
+            cx.notify();
+        }
+    }
+
+    /// Runs row `ix` if it can run (its action dispatched from the input), and closes the menu.
+    fn menu_pick(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.menu_rows();
+        let Some((item, true)) = rows.get(ix) else { return };
+        self.menu = None;
+        cx.notify();
+        match cx.build_action(item.action(), None) {
+            Ok(action) => window.dispatch_action(action, cx),
+            Err(err) => eprintln!("libnevis: no command {}: {err}", item.action()),
+        }
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The menu, over everything, while it shows.
+    fn menu_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.menu.as_ref()?;
+        let rows: Vec<menu::Row> = self
+            .menu_rows()
+            .into_iter()
+            .map(|(item, on)| menu::Row::new(item.label().to_owned(), item.group(), on))
+            .collect();
+        let list = menu::list(
+            "input-menu",
+            "Edit",
+            &self.style,
+            &[],
+            &rows,
+            menu.chosen,
+            cx.listener(|i, ix: &usize, w, cx| i.menu_pick(*ix, w, cx)),
+            cx.listener(|i, _, _, cx| i.close_menu(cx)),
+        );
+        Some(menu::popup(menu.at, menu.rtl, list))
+    }
+
     fn wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let dy = e.delta.pixel_delta(window.line_height()).y;
         let mut s = self.scroll.0.borrow_mut();
@@ -1104,6 +1260,10 @@ impl Focusable for Input {
 impl Render for Input {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus.clone();
+        // The focus went to another element (Tab, a click there): the menu goes with it.
+        if self.menu.is_some() && !focus.contains_focused(window, cx) {
+            self.menu = None;
+        }
         self.caret.sync(&focus, (&self.text, &self.sel, self.reversed), self.style.caret_blink(), window, cx);
         let (anchor, caret) = if self.reversed { (self.sel.end, self.sel.start) } else { (self.sel.start, self.sel.end) };
         // Its text as runs under its node, so a screen reader reads it by character, word and
@@ -1120,7 +1280,7 @@ impl Render for Input {
             .aria_label(self.label.clone())
             .aria_placeholder(self.placeholder.clone())
             .when(listening, |d| self.with_a11y_text(d, cx))
-            .key_context("Input")
+            .key_context(if self.menu.is_some() { "Input InputMenu" } else { "Input" })
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             // One line sits in a row (the find bar's); several take their owner's width.
@@ -1168,6 +1328,25 @@ impl Render for Input {
             .on_action(cx.listener(Self::enter))
             .on_action(cx.listener(Self::newline))
             .on_action(|_: &InputShowCharacterPalette, window, _| window.show_character_palette())
+            .on_action(cx.listener(Self::context_key))
+            // Closed since this frame was drawn (its key context still says open): the key goes on.
+            .on_action(cx.listener(|i, _: &InputMenuUp, _, cx| match i.menu {
+                Some(_) => i.menu_move(false, cx),
+                None => cx.propagate(),
+            }))
+            .on_action(cx.listener(|i, _: &InputMenuDown, _, cx| match i.menu {
+                Some(_) => i.menu_move(true, cx),
+                None => cx.propagate(),
+            }))
+            .on_action(cx.listener(|i, _: &InputMenuPick, w, cx| match i.menu.as_ref().map(|m| m.chosen) {
+                Some(chosen) => i.menu_pick(chosen, w, cx),
+                None => cx.propagate(),
+            }))
+            .on_action(cx.listener(|i, _: &InputMenuClose, _, cx| match i.menu {
+                Some(_) => i.close_menu(cx),
+                None => cx.propagate(),
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::context_click))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::middle_down))
             .on_mouse_up(MouseButton::Left, cx.listener(|i, _, _, cx| i.mouse_up(cx)))
@@ -1185,6 +1364,7 @@ impl Render for Input {
                             .child(scrollbar::vertical("input-scrollbar", &self.scroll).color(hsla(c.text)))
                     }),
             )
+            .children(self.menu_popup(cx))
     }
 }
 

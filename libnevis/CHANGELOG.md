@@ -2,6 +2,16 @@
 
 libnevis follows semantic versioning from 0.1.0. Each API change gets an entry here.
 
+## Unreleased
+
+- `Input` has a right-click menu: Undo, Redo, Cut, Copy, Paste and Select All, each greyed
+  out while it cannot run, then the host's own rows (`Input::menu_items`, none by default).
+  Shift+F10 and the Menu key open it at the caret (`InputContextMenu`); ↑ ↓ Enter Esc work in
+  it under the new `InputMenu` key context (`keys::Scope::InputMenu`). In right-to-left text it
+  opens towards the left.
+- The note's menu and the input's share one look (`menu.rs`), and both now take the pointer
+  for themselves: what lies under them is neither hovered nor clicked.
+
 ## 0.1.2 (2026-12-02)
 
 - `Vault::attachments(note) -> Option<vault::Attachments>` (optional, `None` by default): the

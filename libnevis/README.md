@@ -53,7 +53,7 @@ libnevis::bind_default_keys(cx, "Editor")?;      // optional
 - Inside the editor's context are `Text`, `FindBar` (with `Replacement`), `GoToBar`, `SpellMenu`,
   `Complete` and `Input`. A host binding its own keys targets them as `"<context> > Text"`.
   `Input` (any `input::Input`, the find bar's or the host's own) is bound under `"Input"`
-  alone, so it works outside the editor too.
+  alone, so it works outside the editor too, with `InputMenu` while its right-click menu shows.
 - `keys::DEFAULT_KEYS` is the whole table (keys, action name, scope), so a host can show it or
   rebind it. A host may skip `bind_default_keys` and bind the actions itself.
 - The defaults never bind `keys::HOST_KEYS`: Ctrl+N, Ctrl+J, Ctrl+P, Ctrl+B, Ctrl+E, Ctrl+,

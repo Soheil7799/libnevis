@@ -10,7 +10,8 @@
 //! - `Button`: a find bar button with the focus (Enter and Space press it);
 //! - `GoToBar`: the go-to-line bar;
 //! - `SpellMenu` and `Complete`, on `Text` while the note's menu or the completion shows;
-//! - `Input`: a text input (`input::Input`: the find bar's fields, or one the host shows itself).
+//! - `Input`: a text input (`input::Input`: the find bar's fields, or one the host shows itself),
+//!   with `InputMenu` while its right-click menu shows.
 //!
 //! The defaults leave every key loom uses unbound (`HOST_KEYS`): Ctrl+N, Ctrl+J, Ctrl+P,
 //! Ctrl+B, Ctrl+E, Ctrl+, , Ctrl+/ , Ctrl+` and Alt+1 to Alt+4.
@@ -32,6 +33,8 @@ pub enum Scope {
     Editor(&'static str),
     /// In any text input (`input::Input`), inside the editor or not.
     Input,
+    /// In a text input while its right-click menu shows.
+    InputMenu,
 }
 
 /// One default key: its keystrokes (GPUI's syntax), the action's name and where it works.
@@ -115,6 +118,13 @@ pub const DEFAULT_KEYS: &[DefaultKey] = &[
     // nothing), so elsewhere Ctrl+. stays free for the host; the action is there everywhere.
     #[cfg(target_os = "macos")]
     key("ctrl-.", "libnevis::InputShowCharacterPalette", INPUT),
+    // The input's menu, and in it (bound after the input's own ↑ ↓ Enter, so these win).
+    key("shift-f10", "libnevis::InputContextMenu", INPUT),
+    key("menu", "libnevis::InputContextMenu", INPUT),
+    key("up", "libnevis::InputMenuUp", Scope::InputMenu),
+    key("down", "libnevis::InputMenuDown", Scope::InputMenu),
+    key("enter", "libnevis::InputMenuPick", Scope::InputMenu),
+    key("escape", "libnevis::InputMenuClose", Scope::InputMenu),
     // Find: in the note or its bar.
     key("ctrl-f", "libnevis::Find", ANYWHERE),
     key("ctrl-h", "libnevis::Replace", ANYWHERE),
@@ -235,6 +245,7 @@ fn predicate(context: &str, scope: Scope) -> String {
         Scope::Editor("") => context.to_owned(),
         Scope::Editor(part) => format!("{context} > ({part})"),
         Scope::Input => "Input".to_owned(),
+        Scope::InputMenu => "InputMenu".to_owned(),
     }
 }
 

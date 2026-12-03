@@ -239,6 +239,16 @@ impl History {
         Some(edit)
     }
 
+    /// Whether there is a step to take back.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// Whether there is a step taken back to make again.
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     /// The step to make again: replace `start..start + old.len()` with `new`, then select
     /// `after`.
     pub fn redo(&mut self) -> Option<Edit> {

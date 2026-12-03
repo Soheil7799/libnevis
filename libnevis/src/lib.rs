@@ -64,6 +64,7 @@ pub mod input;
 pub mod keys;
 #[doc(hidden)]
 pub mod lines;
+mod menu;
 #[doc(hidden)]
 pub mod markdown;
 mod motion;

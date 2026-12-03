@@ -14,15 +14,22 @@ use gpui::{
 
 use super::{Input, InputEvent};
 
-/// The window's root: the input, 300 px wide, and every event it sent.
+/// The window's root: the input, 300 px wide, every event it sent, and the clipboard commands
+/// that reached it (the headless platform has no clipboard to show their effect).
 struct Host {
     input: Entity<Input>,
     events: Rc<RefCell<Vec<InputEvent>>>,
+    clipboard: Rc<RefCell<Vec<&'static str>>>,
 }
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().w(px(300.)).child(self.input.clone())
+        let (copied, pasted) = (self.clipboard.clone(), self.clipboard.clone());
+        div()
+            .w(px(300.))
+            .capture_action(move |_: &super::InputCopy, _, _| copied.borrow_mut().push("copy"))
+            .capture_action(move |_: &super::InputPaste, _, _| pasted.borrow_mut().push("paste"))
+            .child(self.input.clone())
     }
 }
 
@@ -41,7 +48,7 @@ fn with_input(
             let heard = events.clone();
             cx.subscribe(&input, move |_, e: &InputEvent, _| heard.borrow_mut().push(e.clone())).detach();
             input.update(cx, |i, cx| i.focus(window, cx));
-            cx.new(|_| Host { input, events })
+            cx.new(|_| Host { input, events, clipboard: Rc::default() })
         })
         .unwrap()
     };
@@ -451,5 +458,246 @@ fn a_click_past_a_row_broken_inside_a_word_lands_after_its_last_letter() {
         assert_eq!(read(window, cx, |i| i.cursor()), next, "after the first row's last letter");
         // Drawn at the first row's end.
         assert_eq!(read(window, cx, |i| i.row_end), Some(next));
+    });
+}
+
+/// Presses `button` at `position` in the window.
+fn press(window: WindowHandle<Host>, button: MouseButton, position: gpui::Point<gpui::Pixels>, cx: &mut AsyncApp) {
+    let down = MouseDownEvent { button, position, modifiers: Modifiers::none(), click_count: 1, first_mouse: false };
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_event(PlatformInput::MouseDown(down), cx);
+    })
+    .unwrap();
+}
+
+/// The menu's rows that can run now, by label; `None` while it is closed.
+fn menu_on(window: WindowHandle<Host>, cx: &mut AsyncApp) -> Option<Vec<String>> {
+    read(window, cx, |i| {
+        i.menu.as_ref()?;
+        Some(i.menu_rows().into_iter().filter(|(_, on)| *on).map(|(item, _)| item.label().to_owned()).collect())
+    })
+}
+
+/// Runs the menu's row `label`, as a click on it does.
+fn pick(window: WindowHandle<Host>, label: &str, cx: &mut AsyncApp) {
+    window
+        .update(cx, |host, window, cx| {
+            host.input.update(cx, |i, cx| {
+                let ix = i.menu_rows().iter().position(|(item, _)| item.label() == label).unwrap();
+                i.menu_pick(ix, window, cx);
+            })
+        })
+        .unwrap();
+    draw(window, cx);
+}
+
+/// Opens the menu from the keyboard, the clipboard holding something to paste or not (the
+/// headless platform has no clipboard: it is set as the menu read it).
+fn open_menu(window: WindowHandle<Host>, can_paste: bool, cx: &mut AsyncApp) {
+    keys(window, "shift-f10", cx);
+    update(window, cx, |i, _| {
+        i.menu.as_mut().expect("Shift+F10 opens it").can_paste = can_paste;
+        i.menu_move_to_first();
+    });
+    draw(window, cx);
+}
+
+/// The clipboard commands that reached the input since last asked.
+fn clipboard(window: WindowHandle<Host>, cx: &mut AsyncApp) -> Vec<&'static str> {
+    window.read_with(cx, |host, _| host.clipboard.take()).unwrap()
+}
+
+#[test]
+fn the_menu_greys_out_what_cannot_run() {
+    with_input(|i| i, async |window, cx| {
+        open_menu(window, true, cx);
+        let labels = read(window, cx, |i| i.menu_rows().into_iter().map(|(item, _)| item.label().to_owned()).collect::<Vec<_>>());
+        assert_eq!(labels, ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"]);
+        assert_eq!(menu_on(window, cx).unwrap(), ["Paste"], "empty: nothing to undo, select, cut or copy");
+        keys(window, "escape", cx);
+        assert_eq!(menu_on(window, cx), None, "Esc closes it");
+
+        type_in(window, "hello", cx);
+        update(window, cx, |i, cx| i.select(0..2, cx));
+        open_menu(window, true, cx);
+        assert_eq!(menu_on(window, cx).unwrap(), ["Undo", "Cut", "Copy", "Paste", "Select All"]);
+        keys(window, "escape", cx);
+
+        // A new text (no history), nothing selected, an empty clipboard.
+        update(window, cx, |i, cx| i.set_text("hi", cx));
+        open_menu(window, false, cx);
+        assert_eq!(menu_on(window, cx).unwrap(), ["Select All"]);
+        keys(window, "escape", cx);
+        // Something to redo.
+        type_in(window, "!", cx);
+        keys(window, "ctrl-z", cx);
+        open_menu(window, false, cx);
+        assert_eq!(menu_on(window, cx).unwrap(), ["Redo", "Select All"]);
+    });
+}
+
+#[test]
+fn an_empty_clipboard_greys_out_paste() {
+    // The headless platform's clipboard is always empty.
+    with_input(|i| i, async |window, cx| {
+        keys(window, "shift-f10", cx);
+        assert_eq!(read(window, cx, |i| i.menu.as_ref().map(|m| m.can_paste)), Some(false));
+    });
+}
+
+#[test]
+fn each_menu_row_runs_its_command() {
+    with_input(|i| i, async |window, cx| {
+        type_in(window, "hello world", cx);
+        update(window, cx, |i, cx| i.select(0..5, cx));
+        open_menu(window, true, cx);
+        pick(window, "Copy", cx);
+        assert_eq!(menu_on(window, cx), None, "a row closes the menu");
+        assert_eq!(clipboard(window, cx), ["copy"]);
+        update(window, cx, |i, cx| i.select(0..5, cx));
+        open_menu(window, true, cx);
+        pick(window, "Cut", cx);
+        assert_eq!(read(window, cx, |i| i.text().to_owned()), " world");
+        open_menu(window, true, cx);
+        pick(window, "Paste", cx);
+        assert_eq!(clipboard(window, cx), ["paste"]);
+        open_menu(window, true, cx);
+        pick(window, "Undo", cx);
+        assert_eq!(read(window, cx, |i| i.text().to_owned()), "hello world");
+        open_menu(window, true, cx);
+        pick(window, "Redo", cx);
+        assert_eq!(read(window, cx, |i| i.text().to_owned()), " world");
+        open_menu(window, true, cx);
+        pick(window, "Select All", cx);
+        assert_eq!(read(window, cx, |i| i.selection()), 0..6);
+        // A row that cannot run does nothing and leaves the menu open.
+        open_menu(window, true, cx);
+        pick(window, "Redo", cx);
+        assert!(menu_on(window, cx).is_some());
+        assert_eq!(read(window, cx, |i| i.text().to_owned()), " world");
+    });
+}
+
+#[test]
+fn the_keyboard_walks_the_rows_that_can_run() {
+    with_input(|i| i, async |window, cx| {
+        type_in(window, "hello", cx);
+        update(window, cx, |i, cx| i.select(0..5, cx));
+        open_menu(window, false, cx);
+        // On Undo first; Redo and Paste cannot run: ↓ goes to Cut, then Copy, then Select All.
+        assert_eq!(read(window, cx, |i| i.menu.as_ref().map(|m| m.chosen)), Some(0));
+        keys(window, "down", cx);
+        assert_eq!(read(window, cx, |i| i.menu.as_ref().map(|m| m.chosen)), Some(2));
+        keys(window, "down down", cx);
+        assert_eq!(read(window, cx, |i| i.menu.as_ref().map(|m| m.chosen)), Some(5));
+        keys(window, "down", cx);
+        assert_eq!(read(window, cx, |i| i.menu.as_ref().map(|m| m.chosen)), Some(0), "round to Undo");
+        keys(window, "up up up enter", cx);
+        draw(window, cx);
+        assert_eq!(read(window, cx, |i| i.text().to_owned()), "", "Enter ran Cut");
+        assert!(!read(window, cx, |i| i.history.can_redo()), "not Undo");
+        assert_eq!(menu_on(window, cx), None);
+        // Up and Down move the caret again once it is closed.
+        events(window, cx);
+        keys(window, "down", cx);
+        assert_eq!(events(window, cx), [InputEvent::DownAtBottom]);
+    });
+}
+
+#[test]
+fn moving_the_caret_or_typing_closes_the_menu_and_keys_go_on() {
+    with_input(|i| i, async |window, cx| {
+        type_in(window, "hello", cx);
+        open_menu(window, true, cx);
+        keys(window, "left", cx);
+        assert_eq!(menu_on(window, cx), None, "its Cut and Copy were for the old selection");
+        open_menu(window, true, cx);
+        type_in(window, "!", cx);
+        assert_eq!(menu_on(window, cx), None);
+        // Closed while the frame drawn still says open: Enter goes on as a submit.
+        events(window, cx);
+        keys(window, "enter", cx);
+        assert_eq!(submits(&events(window, cx)), ["hell!o"]);
+    });
+}
+
+gpui::actions!(input_menu_test, [HostCommand]);
+
+#[test]
+fn the_host_adds_its_own_rows() {
+    let ran: Rc<RefCell<u32>> = Rc::default();
+    let heard = ran.clone();
+    with_input(
+        |i| i.menu_items(vec![crate::MenuItem::new("Insert Date", "input_menu_test::HostCommand", 3)]),
+        async move |window, cx| {
+            cx.update(|cx| {
+                cx.on_action(move |_: &HostCommand, _| *heard.borrow_mut() += 1);
+            });
+            open_menu(window, true, cx);
+            let last = read(window, cx, |i| i.menu_rows().last().map(|(item, on)| (item.label().to_owned(), *on)));
+            assert_eq!(last, Some(("Insert Date".to_owned(), true)));
+            pick(window, "Insert Date", cx);
+            assert_eq!(*ran.borrow(), 1);
+        },
+    );
+}
+
+#[test]
+fn a_right_click_keeps_a_selection_it_lands_in_and_moves_the_caret_otherwise() {
+    with_input(|i| i, async |window, cx| {
+        type_in(window, "hello world", cx);
+        update(window, cx, |i, cx| i.select(0..5, cx));
+        draw(window, cx);
+        let (origin, inside, outside) = read(window, cx, |i| {
+            let laid = i.laid.as_ref().unwrap();
+            (laid.origin, laid.lines.caret(2), laid.lines.caret(8))
+        });
+        press(window, MouseButton::Right, origin + inside + point(px(1.), px(2.)), cx);
+        draw(window, cx);
+        assert_eq!(read(window, cx, |i| i.selection()), 0..5);
+        assert!(menu_on(window, cx).is_some());
+        // A click outside closes it, and nothing under it opens again.
+        press(window, MouseButton::Left, point(px(390.), px(390.)), cx);
+        draw(window, cx);
+        assert_eq!(menu_on(window, cx), None);
+        press(window, MouseButton::Right, origin + outside + point(px(1.), px(2.)), cx);
+        draw(window, cx);
+        assert_eq!(read(window, cx, |i| i.selection()), 8..8);
+        assert!(menu_on(window, cx).is_some());
+    });
+}
+
+#[test]
+fn the_menu_takes_the_pointer_for_itself() {
+    with_input(|i| i.auto_grow(4, 4), async |window, cx| {
+        type_in(window, "hello world", cx);
+        update(window, cx, |i, cx| i.select(0..5, cx));
+        draw(window, cx);
+        let origin = read(window, cx, |i| i.laid.as_ref().unwrap().origin);
+        // Opened over the text: a left click on a row lands in the menu, not the text below it.
+        let at = origin + point(px(1.), px(2.));
+        press(window, MouseButton::Right, at, cx);
+        draw(window, cx);
+        press(window, MouseButton::Left, at + point(px(20.), px(12.)), cx);
+        draw(window, cx);
+        assert_eq!(read(window, cx, |i| i.selection()), 0..5, "the text under the menu took no click");
+    });
+}
+
+#[test]
+fn a_persian_line_opens_its_menu_to_the_left() {
+    with_input(|i| i, async |window, cx| {
+        type_in(window, "سلام دنیا", cx);
+        update(window, cx, |i, cx| i.select(0.."سلام".len(), cx));
+        draw(window, cx);
+        open_menu(window, true, cx);
+        assert_eq!(read(window, cx, |i| i.menu.as_ref().map(|m| m.rtl)), Some(true));
+        let (at, caret) = read(window, cx, |i| {
+            let laid = i.laid.as_ref().unwrap();
+            (i.menu.as_ref().unwrap().at, laid.origin + laid.lines.caret(i.cursor()))
+        });
+        assert_eq!(at.x, caret.x, "at the caret, on the right");
+        pick(window, "Cut", cx);
+        assert_eq!(read(window, cx, |i| i.text().to_owned()), " دنیا");
     });
 }

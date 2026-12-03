@@ -36,7 +36,7 @@ use std::sync::Mutex;
 
 use gpui::{
     AppContext, Context, MouseButton, MouseDownEvent, Pixels, Point, Task,
-    UnderlineStyle, Window, actions, anchored, deferred, div, point, prelude::*, px,
+    UnderlineStyle, Window, actions, point, prelude::*, px,
 };
 #[cfg(feature = "spell")]
 use spellbook::Dictionary;
@@ -59,7 +59,7 @@ impl Dictionary {
 }
 
 use super::{Editor, Event};
-use crate::{MenuItem, Options};
+use crate::{MenuItem, Options, menu};
 use crate::syntax::Token;
 use crate::theme::hsla;
 use nevis_core::style;
@@ -133,6 +133,8 @@ struct Menu {
     chosen: usize,
     /// The text's version it opened on: any edit closes it.
     version: u64,
+    /// The caret's line reads right to left: the menu opens towards the left.
+    rtl: bool,
     _looking: Option<Task<()>>,
 }
 
@@ -504,6 +506,7 @@ impl Editor {
             word,
             chosen: 0,
             version: self.version,
+            rtl: self.caret_rtl(),
             _looking: looking,
         });
         cx.notify();
@@ -585,72 +588,49 @@ impl Editor {
             .on_action(cx.listener(Self::spell_menu_key))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::spell_click));
         let Some(menu) = &self.spell.menu else { return note };
-        let c = &self.theme.colors;
         let language = self.spell.dictionaries.as_ref().map(|d| d.language.clone()).unwrap_or_default();
-        let row = |id: usize, label: String| {
-            div()
-                .id(("spell-item", id))
-                .px_3()
-                .py_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_color(hsla(c.text))
-                .hover(|s| s.bg(hsla(c.selection)))
-                .when(id == menu.chosen, |s| s.bg(hsla(c.selection)))
-                .aria_selected(id == menu.chosen)
-                .aria_label(label.clone())
-                .child(label)
+        let notes: &[&'static str] = match (&menu.word, &menu.corrections) {
+            (None, _) => &[],
+            (Some(_), None) => &["Looking for corrections…"],
+            (Some(_), Some(none)) if none.is_empty() => &["No corrections"],
+            (Some(_), Some(_)) => &[],
         };
-        let note_line = |text: &'static str| div().px_3().py_1().text_color(hsla(c.dim)).child(text);
-        let separator = || div().my_1().h(px(1.)).bg(hsla(c.border));
-        let mut list = div()
-            .id("spell-menu")
-            .role(gpui::Role::Menu)
-            .aria_label("Note")
-            .flex()
-            .flex_col()
-            .min_w(px(200.))
-            .p_1()
-            .bg(hsla(c.surface))
-            .border_1()
-            .border_color(hsla(c.border))
-            .rounded_md()
-            .shadow_md()
-            .text_size(px(14.))
-            .font_family(self.theme.body.clone())
-            .on_mouse_down_out(cx.listener(|e, _, _, cx| {
+        let items = self.spell_items();
+        let rows: Vec<menu::Row> = items
+            .iter()
+            .map(|item| {
+                let label = match item {
+                    Item::Correct(word) => word.clone(),
+                    Item::Add => "Add to Dictionary".to_owned(),
+                    Item::Ignore => "Ignore".to_owned(),
+                    Item::Run(item) => item.label().to_owned(),
+                    Item::Language(name) => name.clone(),
+                };
+                let mut row = menu::Row::new(label, item.group(), true);
+                if let Item::Language(name) = item {
+                    row.toggled = Some(*name == language);
+                }
+                row
+            })
+            .collect();
+        let (at, chosen, rtl) = (menu.at, menu.chosen, menu.rtl);
+        let list = menu::list(
+            "spell-menu",
+            "Note",
+            &self.theme,
+            notes,
+            &rows,
+            chosen,
+            cx.listener(move |e, ix: &usize, w, cx| {
+                if let Some(item) = items.get(*ix).cloned() {
+                    e.spell_pick(item, w, cx);
+                }
+            }),
+            cx.listener(|e, _, _, cx| {
                 e.spell.menu = None;
                 cx.notify();
-            }))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        if menu.word.is_some() {
-            match &menu.corrections {
-                None => list = list.child(note_line("Looking for corrections…")),
-                Some(none) if none.is_empty() => list = list.child(note_line("No corrections")),
-                Some(_) => {}
-            }
-        }
-        let items = self.spell_items();
-        for (id, item) in items.iter().cloned().enumerate() {
-            let label = match &item {
-                Item::Correct(word) => word.clone(),
-                Item::Add => "Add to Dictionary".to_owned(),
-                Item::Ignore => "Ignore".to_owned(),
-                Item::Run(item) => item.label().to_owned(),
-                Item::Language(name) => name.clone(),
-            };
-            if id.checked_sub(1).and_then(|before| items.get(before)).is_some_and(|before| before.group() != item.group()) {
-                list = list.child(separator());
-            }
-            let row = match &item {
-                Item::Language(name) => row(id, label)
-                    .role(gpui::Role::MenuItemRadio)
-                    .aria_toggled(if *name == language { gpui::Toggled::True } else { gpui::Toggled::False })
-                    .when(*name == language, |s| s.font_weight(gpui::FontWeight::BOLD)),
-                _ => row(id, label).role(gpui::Role::MenuItem),
-            };
-            list = list.child(row.on_click(cx.listener(move |e, _, w, cx| e.spell_pick(item.clone(), w, cx))));
-        }
+            }),
+        );
         note.key_context("Text SpellMenu")
             .on_action(cx.listener(|e, _: &SpellMenuUp, _, cx| e.spell_menu_move(false, cx)))
             .on_action(cx.listener(|e, _: &SpellMenuDown, _, cx| e.spell_menu_move(true, cx)))
@@ -659,7 +639,7 @@ impl Editor {
                 e.spell.menu = None;
                 cx.notify();
             }))
-            .child(deferred(anchored().position(menu.at).snap_to_window().child(list)))
+            .child(menu::popup(at, rtl, list))
     }
 }
 
