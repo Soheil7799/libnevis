@@ -2,7 +2,7 @@
 
 libnevis follows semantic versioning from 0.1.0. Each API change gets an entry here.
 
-## Unreleased
+## 0.1.3 (2026-12-04)
 
 - `Input` has a right-click menu: Undo, Redo, Cut, Copy, Paste and Select All, each greyed
   out while it cannot run, then the host's own rows (`Input::menu_items`, none by default).
