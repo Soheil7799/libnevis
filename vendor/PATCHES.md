@@ -71,6 +71,14 @@ nevis-only local edits, marked `// nevis:` (or `# nevis:`), not in loom's copy y
   Italic is unchanged: a face with no italic is still drawn upright. Tested by `libnevis`
   `bidi::leading_digits::a_variable_font_draws_bold`, which fails without the change. Carry it
   to loom; worth an upstream PR, only with the maintainer's OK.
+- A forced base direction (asked for by loom: code lines starting with a Persian comment were laid
+  out right to left). `TextStyle::direction` (`Styled::text_direction`, inherited) reaches the
+  text element's `shape_text_in_direction`, the line layout cache (part of its key) and
+  `PlatformTextSystem::layout_line_in_direction`, whose default ignores it; `gpui_wgpu` passes it
+  to cosmic-text's new `ShapeLine::new_in_direction`, which gives it to `BidiInfo::new` as the
+  paragraph level. `None` is the first-strong-letter rule as before. Tested by `libnevis`
+  `bidi::tests::a_forced_direction_keeps_a_code_line_left_to_right`. Carry it to loom; upstream
+  it as a PR.
 - Wrapping in linear time (approved 2026-11-28). `gpui/src/text_system/line_layout.rs`
   `LineLayout::wrap` (from #67098) filtered every glyph of the line once per row, so wrapping
   was quadratic in a paragraph's length: a 1 MB one-paragraph note took 9 to 11 s to open,

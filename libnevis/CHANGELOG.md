@@ -2,6 +2,10 @@
 
 libnevis follows semantic versioning from 0.1.0. Each API change gets an entry here.
 
+## 0.1.4 (2026-12-04)
+
+- GPUI's `TextStyle` has `direction: Option<TextDirection>` (`Styled::text_direction`): `Ltr` keeps a code line that starts with Persian left to right; `None` (the default) takes each line's direction from its first strong letter, as before.
+
 ## 0.1.3 (2026-12-04)
 
 - `Input` has a right-click menu: Undo, Redo, Cut, Copy, Paste and Select All, each greyed

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Bounds, DevicePixels, Hsla, Pixels, PlatformTextSystem, Point, Result, SharedString, Size,
-    StrikethroughStyle, TextRenderingMode, UnderlineStyle, px,
+    StrikethroughStyle, TextDirection, TextRenderingMode, UnderlineStyle, px,
 };
 use anyhow::Context as _;
 use collections::{FxHashMap, FxHashSet};
@@ -732,6 +732,21 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
+        self.shape_text_in_direction(text, font_size, runs, wrap_width, line_clamp, None)
+    }
+
+    /// nevis: [`Self::shape_text`] with each line's base direction given (`None`: from its
+    /// first strong letter, as `shape_text` does). A code line that starts with a Persian
+    /// comment stays left to right with `Some(TextDirection::Ltr)`.
+    pub fn shape_text_in_direction(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        wrap_width: Option<Pixels>,
+        line_clamp: Option<usize>,
+        direction: Option<TextDirection>,
+    ) -> Result<SmallVec<[WrappedLine; 1]>> {
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
         let mut font_runs = self.font_runs_buffer.take();
 
@@ -798,6 +813,7 @@ impl WindowTextSystem {
                 &font_runs,
                 wrap_width,
                 max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
+                direction,
             );
             wrapped_lines += layout.wrap_boundaries.len();
 
@@ -874,7 +890,7 @@ impl WindowTextSystem {
         let font_runs = self.font_runs(runs);
         let layout = self
             .line_layout_cache
-            .layout_line(text, font_size, &font_runs, force_width);
+            .layout_line(text, font_size, &font_runs, force_width, None);
         self.font_runs_buffer.set(font_runs);
         layout
     }
@@ -927,6 +943,7 @@ impl WindowTextSystem {
                     len: buffer.len(),
                     font_id,
                 }],
+                None,
                 None,
             )
             .width

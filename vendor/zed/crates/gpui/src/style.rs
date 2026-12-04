@@ -432,6 +432,15 @@ pub enum TextAlign {
     Right,
 }
 
+/// A paragraph's base direction: where its line starts, and how its mixed runs are ordered.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum TextDirection {
+    /// Left to right, whatever the text starts with (code).
+    Ltr,
+    /// Right to left, whatever the text starts with.
+    Rtl,
+}
+
 /// The properties that can be used to style text in GPUI
 #[derive(Refineable, Clone, Debug, PartialEq)]
 #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -480,6 +489,10 @@ pub struct TextStyle {
 
     /// The number of lines to display before truncating the text
     pub line_clamp: Option<usize>,
+
+    /// nevis: each line's base direction; `None` takes it from the line's first strong letter.
+    /// Only the cosmic-text system (Linux) honours it; the others take the first strong letter.
+    pub direction: Option<TextDirection>,
 }
 
 impl Default for TextStyle {
@@ -501,6 +514,7 @@ impl Default for TextStyle {
             text_overflow: None,
             text_align: TextAlign::default(),
             line_clamp: None,
+            direction: None,
         }
     }
 }

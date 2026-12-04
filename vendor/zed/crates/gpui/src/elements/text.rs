@@ -724,7 +724,7 @@ impl TextMeasure {
                 )
             } else if let Some(unclipped) = window
                 .text_system()
-                .shape_text(text.clone(), font_size, &runs, None, None)
+                .shape_text_in_direction(text.clone(), font_size, &runs, None, None, text_style.direction)
                 .log_err()
                 && unclipped
                     .iter()
@@ -754,12 +754,13 @@ impl TextMeasure {
         // Text that fails to shape is measured as empty.
         let (lines, len) = window
             .text_system()
-            .shape_text(
+            .shape_text_in_direction(
                 text,
                 font_size,
                 &runs,
                 wrap_width,            // Wrap if we know the width.
                 text_style.line_clamp, // Limit the number of lines if line_clamp is set.
+                text_style.direction,
             )
             .log_err()
             .map(|lines| (lines, len))

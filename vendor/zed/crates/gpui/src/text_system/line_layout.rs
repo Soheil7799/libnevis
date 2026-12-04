@@ -1,4 +1,6 @@
-use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
+use crate::{
+    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextDirection, point, px,
+};
 use collections::FxHashMap;
 use smallvec::SmallVec;
 use std::{
@@ -741,6 +743,7 @@ impl LineLayoutCache {
         runs: &[FontRun],
         wrap_width: Option<Pixels>,
         max_lines: Option<usize>,
+        direction: Option<TextDirection>,
     ) -> Arc<WrappedLineLayout>
     where
         Text: AsRef<str>,
@@ -754,6 +757,7 @@ impl LineLayoutCache {
             wrap_width,
             max_lines,
             force_width: None,
+            direction,
         } as &dyn AsCacheKeyRef;
 
         let state = self.state.borrow();
@@ -774,7 +778,7 @@ impl LineLayoutCache {
         } else {
             drop(state);
             let text = SharedString::from(text);
-            let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
+            let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None, direction);
             let wrapped = wrap_width.and_then(|wrap_width| {
                 unwrapped_layout.wrap(
                     text.as_ref(),
@@ -802,6 +806,7 @@ impl LineLayoutCache {
                 wrap_width,
                 max_lines,
                 force_width: None,
+                direction,
             });
 
             let mut state = self.state.borrow_mut();
@@ -821,6 +826,7 @@ impl LineLayoutCache {
         font_size: Pixels,
         runs: &[FontRun],
         force_width: Option<Pixels>,
+        direction: Option<TextDirection>,
     ) -> Arc<LineLayout>
     where
         Text: AsRef<str>,
@@ -834,6 +840,7 @@ impl LineLayoutCache {
             wrap_width: None,
             max_lines: None,
             force_width,
+            direction,
         } as &dyn AsCacheKeyRef;
 
         let state = self.state.borrow();
@@ -855,7 +862,7 @@ impl LineLayoutCache {
             let text = SharedString::from(text);
             let mut layout = self
                 .platform_text_system
-                .layout_line(&text, font_size, runs);
+                .layout_line_in_direction(&text, font_size, runs, direction);
 
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
@@ -868,6 +875,7 @@ impl LineLayoutCache {
                 wrap_width: None,
                 max_lines: None,
                 force_width,
+                direction,
             });
             let layout = Arc::new(layout);
             current_frame.lines.insert(key.clone(), layout.clone());
@@ -949,6 +957,7 @@ struct CacheKey {
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
+    direction: Option<TextDirection>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -959,6 +968,7 @@ struct CacheKeyRef<'a> {
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
+    direction: Option<TextDirection>,
 }
 
 impl PartialEq for dyn AsCacheKeyRef + '_ {
@@ -984,6 +994,7 @@ impl AsCacheKeyRef for CacheKey {
             wrap_width: self.wrap_width,
             max_lines: self.max_lines,
             force_width: self.force_width,
+            direction: self.direction,
         }
     }
 }
@@ -1339,11 +1350,11 @@ mod tests {
         }];
 
         let cold_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None, None);
 
         let warm_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(-px(0.)), None);
-        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(-px(0.)), None, None);
+        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None, None);
 
         assert_eq!(warm.wrap_boundaries, cold.wrap_boundaries);
     }
@@ -1357,10 +1368,10 @@ mod tests {
         }];
         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
 
-        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None);
+        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None, None);
         assert!(unclamped.wrap_boundaries.len() > 1);
 
-        let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
+        let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1), None);
         assert!(clamped.wrap_boundaries.is_empty());
     }
 }

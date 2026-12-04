@@ -244,6 +244,11 @@ pub(crate) mod tests {
 
     /// Lays `text` out with the real Linux shaper: Persian in Vazirmatn, the rest in Onest.
     pub(crate) fn shape(text: &str) -> LineLayout {
+        shape_in(text, None)
+    }
+
+    /// [`shape`] with the line's base direction given (`None`: from its first strong letter).
+    fn shape_in(text: &str, direction: Option<gpui::TextDirection>) -> LineLayout {
         let ts = CosmicTextSystem::new("Vazirmatn");
         let onest: &[u8] = include_bytes!("../fonts/onest.ttf");
         let vazirmatn: &[u8] = include_bytes!("../fonts/Vazirmatn-Regular.ttf");
@@ -266,7 +271,25 @@ pub(crate) mod tests {
                 font_id: if persian { fa } else { sans },
             })
             .collect();
-        ts.layout_line(text, px(14.67), &runs)
+        ts.layout_line_in_direction(text, px(14.67), &runs, direction)
+    }
+
+    /// The byte index of the glyph drawn leftmost.
+    fn leftmost(layout: &LineLayout) -> usize {
+        let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+        glyphs.min_by_key(|glyph| glyph.position.x).unwrap().index
+    }
+
+    /// A code line starting with a Persian comment: left to right when asked, "//" drawn first;
+    /// without a direction, right to left from its first strong letter, "//" drawn last.
+    #[test]
+    fn a_forced_direction_keeps_a_code_line_left_to_right() {
+        let t = "// سلام دنیا";
+        assert_eq!(leftmost(&shape_in(t, Some(gpui::TextDirection::Ltr))), 0);
+        assert!(leftmost(&shape(t)) > 2);
+        // Forced right to left, a line starting in English puts its English at the right.
+        assert_eq!(leftmost(&shape("hello سلام")), 0);
+        assert!(leftmost(&shape_in("hello سلام", Some(gpui::TextDirection::Rtl))) > 0);
     }
 
     fn boundaries(text: &str) -> Vec<usize> {

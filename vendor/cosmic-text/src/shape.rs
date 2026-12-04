@@ -1335,6 +1335,22 @@ impl ShapeLine {
         empty
     }
 
+    /// [`Self::new`] with the paragraph's base direction given (`Some`) instead of taken from
+    /// its first strong character (`None`). nevis: an editor keeps a code line left to right
+    /// even when it starts with a Persian comment.
+    pub fn new_in_direction(
+        font_system: &mut FontSystem,
+        line: &str,
+        attrs_list: &AttrsList,
+        shaping: Shaping,
+        tab_width: u16,
+        level: Option<unicode_bidi::Level>,
+    ) -> Self {
+        let mut empty = Self::empty();
+        empty.build_in(font_system, line, attrs_list, shaping, tab_width, level);
+        empty
+    }
+
     /// See [`Self::new`].
     ///
     /// Reuses as much of the pre-existing internal allocations as possible.
@@ -1350,6 +1366,18 @@ impl ShapeLine {
         shaping: Shaping,
         tab_width: u16,
     ) {
+        self.build_in(font_system, line, attrs_list, shaping, tab_width, None);
+    }
+
+    fn build_in(
+        &mut self,
+        font_system: &mut FontSystem,
+        line: &str,
+        attrs_list: &AttrsList,
+        shaping: Shaping,
+        tab_width: u16,
+        level: Option<unicode_bidi::Level>,
+    ) {
         // Clear stale ellipsis span so it gets recomputed with the current attrs.
         // Without this, reusing a ShapeLine from a previous text (via Cached::Unused)
         // would keep an ellipsis shaped with the old attrs.
@@ -1362,7 +1390,7 @@ impl ShapeLine {
         cached_spans.clear();
         cached_spans.extend(spans.drain(..).rev());
 
-        let bidi = unicode_bidi::BidiInfo::new(line, None);
+        let bidi = unicode_bidi::BidiInfo::new(line, level);
         let rtl = if bidi.paragraphs.is_empty() {
             false
         } else {

@@ -340,7 +340,21 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        self.0.write().layout_line(text, font_size, runs)
+        self.0.write().layout_line(text, font_size, runs, None)
+    }
+
+    fn layout_line_in_direction(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+        direction: Option<gpui::TextDirection>,
+    ) -> LineLayout {
+        let level = direction.map(|direction| match direction {
+            gpui::TextDirection::Ltr => unicode_bidi::Level::ltr(),
+            gpui::TextDirection::Rtl => unicode_bidi::Level::rtl(),
+        });
+        self.0.write().layout_line(text, font_size, runs, level)
     }
 
     fn recommended_rendering_mode(
@@ -729,7 +743,13 @@ impl CosmicTextSystemState {
     }
 
     #[profiling::function]
-    fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
+    fn layout_line(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        level: Option<unicode_bidi::Level>,
+    ) -> LineLayout {
         // nevis: keep the shaping cache bounded: every 256 lines laid out, forget the words not
         // shaped in the last 256 to 512.
         static LAID_OUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -737,9 +757,9 @@ impl CosmicTextSystemState {
             self.font_system.shape_run_cache.trim(1);
         }
         if contains_paragraph_separator(text) {
-            self.layout_line_with_separators(text, font_size, font_runs)
+            self.layout_line_with_separators(text, font_size, font_runs, level)
         } else {
-            self.layout_line_no_separators(text, font_size, font_runs)
+            self.layout_line_no_separators(text, font_size, font_runs, level)
         }
     }
 
@@ -748,6 +768,7 @@ impl CosmicTextSystemState {
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
+        level: Option<unicode_bidi::Level>,
     ) -> LineLayout {
         let mut layout = LineLayout {
             font_size,
@@ -767,6 +788,7 @@ impl CosmicTextSystemState {
                 font_size,
                 font_runs,
                 &mut layout,
+                level,
             );
             self.shape_segment(
                 text,
@@ -774,6 +796,7 @@ impl CosmicTextSystemState {
                 font_size,
                 font_runs,
                 &mut layout,
+                level,
             );
             paragraph_start = separator_end;
         }
@@ -784,6 +807,7 @@ impl CosmicTextSystemState {
             font_size,
             font_runs,
             &mut layout,
+            level,
         );
 
         layout
@@ -796,6 +820,7 @@ impl CosmicTextSystemState {
         font_size: Pixels,
         font_runs: &[FontRun],
         layout: &mut LineLayout,
+        level: Option<unicode_bidi::Level>,
     ) {
         if range.is_empty() {
             return;
@@ -803,7 +828,12 @@ impl CosmicTextSystemState {
 
         let segment_font_runs = clip_font_runs(font_runs, range.clone());
         let segment =
-            self.layout_line_no_separators(&text[range.clone()], font_size, &segment_font_runs);
+            self.layout_line_no_separators(
+            &text[range.clone()],
+            font_size,
+            &segment_font_runs,
+            level,
+        );
 
         let mut segment_runs = segment.runs;
         for run in &mut segment_runs {
@@ -835,6 +865,7 @@ impl CosmicTextSystemState {
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
+        level: Option<unicode_bidi::Level>,
     ) -> LineLayout {
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
@@ -885,12 +916,13 @@ impl CosmicTextSystemState {
             offs = run_end;
         }
 
-        let line = ShapeLine::new(
+        let line = ShapeLine::new_in_direction(
             &mut self.font_system,
             text,
             &attrs_list,
             cosmic_text::Shaping::Advanced,
             4,
+            level,
         );
         let mut layout_lines = Vec::with_capacity(1);
         line.layout_to_buffer(
