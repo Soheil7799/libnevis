@@ -6,6 +6,7 @@ libnevis follows semantic versioning from 0.1.0. Each API change gets an entry h
 
 - GPUI's `Window` has `set_zoom(zoom, cx)` and `zoom()`: everything in the window drawn that many
   times as big, text, icons and spacing alike, the window itself its own size.
+- GPUI's cached views (`Entity::cached`) no longer vanish from what a screen reader gets.
 
 ## 0.1.4 (2026-12-04)
 

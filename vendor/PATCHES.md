@@ -296,6 +296,14 @@ input-method rectangles (`PlatformInputHandler`), the window menu's place, the c
 input region and the visual viewport. `bounds`, `window_bounds`, `resize` and the insets stay in
 the desktop's pixels. Tested by `libnevis` `zoom_tests`. Upstream only with the maintainer's OK.
 
+Cached views stay in the accessibility tree (found by loom, 2026-12-23), marked `// nevis:` in
+`gpui/src/view.rs` `prepaint_view`. The tree is built anew each frame from the elements
+prepainted, and a view reused from its cache prepaints none: a screen reader lost everything in
+it (loom's sidebar) until it changed. While assistive technology is connected (`A11y::is_active`)
+cached views are drawn anew each frame; without it nothing changes. Checked by reading loom's
+window over AT-SPI (the headless platform has no adapter to test it with). Worth an upstream
+PR, only with the maintainer's OK.
+
 ## Not applied (kept in `prs/` for reference)
 
 - #67197: another fix of the same function as #67098; conflicts with it.
