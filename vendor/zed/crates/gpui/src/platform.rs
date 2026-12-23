@@ -2250,7 +2250,11 @@ impl PlatformInputHandler {
 
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
+            .update(|window, cx| {
+                // nevis: in the desktop's pixels (`Window::set_zoom`), as all below.
+                let bounds = self.handler.bounds_for_range(range_utf16, window, cx)?;
+                Some(bounds.map(|p| p * window.zoom()))
+            })
             .ok()
             .flatten()
     }
@@ -2260,6 +2264,9 @@ impl PlatformInputHandler {
             .update(|window, cx| {
                 self.handler
                     .selection_bounds_for_range(range_utf16, window, cx)
+                    .into_iter()
+                    .map(|bounds| bounds.map(|p| p * window.zoom()))
+                    .collect()
             })
             .unwrap_or_default()
     }
@@ -2318,7 +2325,8 @@ impl PlatformInputHandler {
         let marked_range = self.handler.marked_text_range(window, cx);
         let selection = self.handler.selected_text_range(true, window, cx)?;
         Self::compute_ime_candidate_bounds(marked_range, &selection, |range| {
-            self.handler.bounds_for_range(range, window, cx)
+            let bounds = self.handler.bounds_for_range(range, window, cx)?;
+            Some(bounds.map(|p| p * window.zoom()))
         })
     }
 
@@ -2333,7 +2341,10 @@ impl PlatformInputHandler {
     #[allow(unused)]
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
         self.cx
-            .update(|window, cx| self.handler.character_index_for_point(point, window, cx))
+            .update(|window, cx| {
+                let point = point / window.zoom();
+                self.handler.character_index_for_point(point, window, cx)
+            })
             .ok()
             .flatten()
     }

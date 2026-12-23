@@ -89,6 +89,9 @@ pub use vault::Vault;
 /// [`Style::from_palette`], `disk::Stamp`, `vault::Note`), so a host uses the same version.
 pub use nevis_core;
 
+#[cfg(test)]
+mod zoom_tests;
+
 /// Runs `test` in a headless GPUI app on what `open` made in it (a window, an entity), then
 /// quits. Fails when the app quit before `test` ran to its end, and aborts the test binary
 /// when it has not quit within 60 s (a missed quit would otherwise hang every test after it).

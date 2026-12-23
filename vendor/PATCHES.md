@@ -285,6 +285,17 @@ the line's reversal already handles. Left-to-right words are unchanged. Tested b
 right-to-left text" above), which fails without it. Carry it to loom; upstream only with the
 maintainer's OK.
 
+A zoom for the whole window (asked for by loom, 2026-12-23), marked `// nevis:` in
+`gpui/src/window.rs`, `interactive.rs` and `platform.rs`. `Window::set_zoom(zoom, cx)` draws
+everything `zoom` times as big, as a browser zooms a page; GPUI has only `set_rem_size`, which
+leaves every length given in pixels as it is. The window's `scale_factor` is the platform's
+times the zoom, and its `viewport_size` and mouse position the platform's divided by it, so
+elements need to know nothing of it. What crosses to the platform is converted there: input
+events as they come in (`PlatformInput::unzoomed`: positions and exact scrolls), and the
+input-method rectangles (`PlatformInputHandler`), the window menu's place, the client inset, the
+input region and the visual viewport. `bounds`, `window_bounds`, `resize` and the insets stay in
+the desktop's pixels. Tested by `libnevis` `zoom_tests`. Upstream only with the maintainer's OK.
+
 ## Not applied (kept in `prs/` for reference)
 
 - #67197: another fix of the same function as #67098; conflicts with it.

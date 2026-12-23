@@ -2,6 +2,11 @@
 
 libnevis follows semantic versioning from 0.1.0. Each API change gets an entry here.
 
+## 0.1.5 (2026-12-23)
+
+- GPUI's `Window` has `set_zoom(zoom, cx)` and `zoom()`: everything in the window drawn that many
+  times as big, text, icons and spacing alike, the window itself its own size.
+
 ## 0.1.4 (2026-12-04)
 
 - GPUI's `TextStyle` has `direction: Option<TextDirection>` (`Styled::text_direction`): `Ltr` keeps a code line that starts with Persian left to right; `None` (the default) takes each line's direction from its first strong letter, as before.

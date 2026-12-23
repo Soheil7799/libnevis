@@ -824,6 +824,53 @@ pub enum PlatformInput {
 }
 
 impl PlatformInput {
+    // nevis: for `Window::set_zoom`.
+    /// This event with its lengths (the pointer's place, an exact scroll) in the pixels of a
+    /// window zoomed `zoom` times.
+    pub fn unzoomed(mut self, zoom: f32) -> Self {
+        if zoom == 1. {
+            return self;
+        }
+        let shrink = |p: &mut Point<Pixels>| *p = *p / zoom;
+        match &mut self {
+            PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_) => {}
+            PlatformInput::MouseDown(e) => shrink(&mut e.position),
+            PlatformInput::MouseUp(e) => shrink(&mut e.position),
+            PlatformInput::MousePressure(e) => shrink(&mut e.position),
+            PlatformInput::MouseMove(e) => shrink(&mut e.position),
+            PlatformInput::MouseExited(e) => shrink(&mut e.position),
+            PlatformInput::Scroll(e) => {
+                shrink(&mut e.position);
+                if let ScrollDelta::Pixels(delta) = &mut e.delta {
+                    shrink(delta);
+                }
+            }
+            PlatformInput::Pinch(e) => shrink(&mut e.position),
+            PlatformInput::LongPress(e) => {
+                shrink(&mut e.start_position);
+                shrink(&mut e.position);
+            }
+            PlatformInput::TouchDrag(e) => {
+                shrink(&mut e.start_position);
+                shrink(&mut e.position);
+            }
+            PlatformInput::BackGesture(e) => shrink(&mut e.start_position),
+            PlatformInput::FileDrop(
+                FileDropEvent::Entered { position, .. }
+                | FileDropEvent::Pending { position }
+                | FileDropEvent::Submit { position },
+            ) => shrink(position),
+            PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => {}
+            PlatformInput::Touch(e) => {
+                shrink(&mut e.position);
+                e.predicted_position.iter_mut().for_each(shrink);
+            }
+        }
+        self
+    }
+
     pub(crate) fn mouse_event(&self) -> Option<&dyn Any> {
         match self {
             PlatformInput::KeyDown { .. } => None,
