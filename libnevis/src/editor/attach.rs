@@ -46,7 +46,12 @@ fn settle_into(
 ) -> (String, Option<String>, Vec<String>) {
     let mut failed = None;
     let mut unmoved = Vec::new();
+    // Moved once, however many links name it.
+    let mut placed_as = std::collections::HashMap::<String, String>::new();
     let mut place = |name: &str| {
+        if let Some(placed) = placed_as.get(name) {
+            return Some(String::clone(placed));
+        }
         if only.is_some_and(|only| !only.iter().any(|n| n == name)) {
             return None;
         }
@@ -61,7 +66,10 @@ fn settle_into(
             crate::file::move_io(&from, &folder.join(&placed)).map(|()| placed)
         });
         match moved {
-            Ok(placed) => Some(placed),
+            Ok(placed) => {
+                placed_as.insert(name.to_owned(), placed.clone());
+                Some(placed)
+            }
             Err(err) => {
                 failed.get_or_insert(format!("{err} ({})", from.display()));
                 unmoved.push(name.to_owned());
@@ -228,9 +236,21 @@ impl Editor {
             }
             (copied, None)
         });
+        let opened = self.opened;
         cx.spawn_in(window, async move |this, cx| {
             let (copied, failed) = copying.await;
             let done = this.update_in(cx, |editor, window, cx| {
+                if editor.opened != opened {
+                    if !copied.is_empty() {
+                        let detail = format!("Another note was opened meanwhile. They are in {}: {}", place.folder().display(), copied.join(", "));
+                        editor.alert("The dropped files aren't linked", &detail, window, cx);
+                    }
+                    return;
+                }
+                // The note got its file meanwhile: its next save moves these beside it too.
+                if matches!(place, Place::Aside(_)) && !editor.path.as_os_str().is_empty() {
+                    editor.unsettled.extend(copied.iter().cloned());
+                }
                 links.extend(copied.iter().map(|name| place.link(name)));
                 if !links.is_empty() {
                     window.focus(&editor.focus, cx);
@@ -250,11 +270,12 @@ impl Editor {
     /// The note was saved for the first time (it is at `self.path` now): the attachments kept
     /// aside move where it keeps attachments (beside it, into `attachments/`, or the vault's
     /// folder), and its links to them follow, never left absolute when the move works.
-    /// `retry`: a later save, moving only the files whose move failed before (`unsettled`),
-    /// told about nothing, so a lasting failure isn't shown at every save.
-    pub(super) fn settle_attachments(&mut self, retry: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// `retry`: a later save, moving only the files whose move failed before (`unsettled`).
+    /// What went wrong with the first file that didn't move, for the caller to tell (at the
+    /// first save only: a lasting failure isn't shown at every one).
+    pub(super) fn settle_attachments(&mut self, retry: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         let aside = attachments::aside();
-        let Some(aside_text) = aside.to_str() else { return };
+        let aside_text = aside.to_str()?;
         let (folder, vault) = match self.attachment_place() {
             Place::Vault(place) => (place.folder, Some(place.prefix)),
             _ => (self.folder().join("attachments"), None),
@@ -263,10 +284,8 @@ impl Editor {
         let (settled, failed, unmoved) =
             settle_into(&self.rope.to_string(), &aside, aside_text, &folder, vault.as_deref(), only.as_deref());
         self.unsettled = unmoved;
-        if let Some(detail) = failed.filter(|_| !retry) {
-            self.alert("Some pasted images stay where they were", &detail, window, cx);
-        }
         self.replace_changed(&settled, window, cx);
+        failed
     }
 
     /// The whole text becomes `new`, as one undo step changing only what differs; the caret

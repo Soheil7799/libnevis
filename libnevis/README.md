@@ -7,8 +7,10 @@ checking and code colours.
 
 The host supplies everything the editor does not own: colours and fonts (`Style`), behaviour
 (`Options`), the notes around the open one (`Vault`, optional), and every effect outside the
-editor (`Event`). The library has no globals, reads no settings file, no XDG folder and no
-environment variable, and never opens a URL or another file itself.
+editor (`Event`). The library reads no settings file and never opens a URL or another file itself.
+One folder is its own: images pasted into a note with no file yet wait in
+`$XDG_STATE_HOME/nevis/attachments` (`~/.local/state/…`) for its first save. A host names its own
+folder there with `nevis_core::positions::set_state_name`, once at start.
 
 ## Install
 
@@ -19,15 +21,15 @@ same tag (see [Sharing GPUI with the host](#sharing-gpui-with-the-host)):
 
 ```toml
 [dependencies]
-libnevis = { git = "https://github.com/Soheil7799/libnevis", tag = "v0.1.0" }
-gpui = { git = "https://github.com/Soheil7799/libnevis", tag = "v0.1.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
-gpui_platform = { git = "https://github.com/Soheil7799/libnevis", tag = "v0.1.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+libnevis = { git = "https://github.com/Soheil7799/libnevis", tag = "v0.1.5" }
+gpui = { git = "https://github.com/Soheil7799/libnevis", tag = "v0.1.5", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { git = "https://github.com/Soheil7799/libnevis", tag = "v0.1.5", default-features = false, features = ["font-kit", "wayland", "x11"] }
 
 [patch.crates-io]
 calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
 async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
 khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
-cosmic-text = { git = "https://github.com/Soheil7799/libnevis", tag = "v0.1.0" }
+cosmic-text = { git = "https://github.com/Soheil7799/libnevis", tag = "v0.1.5" }
 ```
 
 Rust 1.99 or later. Linux (Wayland and X11) is what it is built and tested on.

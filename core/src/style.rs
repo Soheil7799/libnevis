@@ -477,7 +477,10 @@ pub fn spans(source: &str) -> Spans {
     let mut fence: Option<(String, Vec<Range<usize>>)> = None;
     // Code and math, where Obsidian's additions don't count.
     let mut code: Vec<Range<usize>> = Vec::new();
+    // The event before was a quote's start: its markers are this quote's too ("> > ").
+    let mut in_quote = false;
     for (event, range) in markdown::events(source) {
+        let nested = std::mem::replace(&mut in_quote, matches!(event, Event::Start(Tag::BlockQuote(_))));
         if let Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) | Event::Start(Tag::CodeBlock(_)) = &event {
             code.push(range.clone());
         }
@@ -553,7 +556,7 @@ pub fn spans(source: &str) -> Spans {
             }
             Event::Start(Tag::CodeBlock(kind)) => code_block(source, range, kind.is_fenced(), &mut out),
             Event::Start(Tag::Item) => list_marker(source, range, &mut out),
-            Event::Start(Tag::BlockQuote(_)) => quote(source, range, &mut out),
+            Event::Start(Tag::BlockQuote(_)) => quote(source, range, !nested, &mut out),
             Event::Start(Tag::Table(_)) => {
                 out.keep(range.clone());
                 out.block(source, range.clone(), Block::Table);
@@ -608,10 +611,14 @@ pub fn spans(source: &str) -> Spans {
     out.into_spans(source)
 }
 
-/// The quote in quote style; the "> " (or "> > ") at the start of each line dimmed.
-fn quote(source: &str, range: Range<usize>, out: &mut Collector) {
+/// The quote in quote style; with `markers`, the "> " (or "> > ") at the start of each line
+/// dimmed (once for quotes directly inside each other, or thousands of them take seconds).
+fn quote(source: &str, range: Range<usize>, markers: bool, out: &mut Collector) {
     let block = without_newline(source, range);
     out.push(Kind::Quote, block.clone());
+    if !markers {
+        return;
+    }
     let mut line_start = block.start;
     for line in source[block.clone()].split_inclusive('\n') {
         let bytes = line.as_bytes();
@@ -1142,6 +1149,13 @@ mod tests {
         let s = spans("a\n\n---\n\nb <br> c\n");
         assert_eq!(s.of(Kind::Marker), &[3..6]);
         assert_eq!(s.of(Kind::Html), &[10..14]);
+    }
+
+    #[test]
+    fn quotes_in_quotes_have_every_marker_dimmed() {
+        assert_eq!(spans("> > a\n> > b").of(Kind::Marker), &[0..4, 6..10]);
+        // A quote in a list in a quote has its own.
+        assert!(spans("> - > a").of(Kind::Marker).contains(&(4..6)));
     }
 
     #[test]

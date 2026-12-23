@@ -15,7 +15,7 @@ pub struct Run {
 
 /// How `latex` (what is between the dollar signs) is shown.
 pub fn runs(latex: &str) -> Vec<Run> {
-    let atoms = Parser { src: latex, at: 0 }.atoms(None);
+    let atoms = Parser { src: latex, at: 0, depth: 0 }.atoms(None);
     let mut out = Vec::new();
     write(&atoms, 0, 0, &mut out);
     out
@@ -67,7 +67,13 @@ impl Atom {
 struct Parser<'a> {
     src: &'a str,
     at: usize,
+    /// How many groups and arguments the parser is in.
+    depth: u8,
 }
+
+/// The deepest a formula nests: past it the rest shows as typed, or a note could overflow the
+/// stack (and a script's `rise`, up 2 a level, its `i8`).
+const DEEPEST: u8 = 60;
 
 impl<'a> Parser<'a> {
     fn peek(&self) -> Option<char> {
@@ -80,8 +86,24 @@ impl<'a> Parser<'a> {
         Some(c)
     }
 
+    /// What `parse` reads one level down, or past `DEEPEST` the rest as typed.
+    fn nested(&mut self, parse: impl FnOnce(&mut Self) -> Vec<Atom>) -> Vec<Atom> {
+        if self.depth == DEEPEST {
+            let rest = &self.src[std::mem::replace(&mut self.at, self.src.len())..];
+            return if rest.is_empty() { Vec::new() } else { vec![Atom::Text(rest.to_owned(), Class::Ord)] };
+        }
+        self.depth += 1;
+        let atoms = parse(self);
+        self.depth -= 1;
+        atoms
+    }
+
     /// The atoms up to the end, or up to `close` (a closing brace or bracket).
     fn atoms(&mut self, close: Option<char>) -> Vec<Atom> {
+        self.nested(|parser| parser.atoms_to(close))
+    }
+
+    fn atoms_to(&mut self, close: Option<char>) -> Vec<Atom> {
         let mut atoms = Vec::new();
         while let Some(c) = self.bump() {
             match c {
@@ -104,6 +126,10 @@ impl<'a> Parser<'a> {
 
     /// What a script applies: the braced group, or the one character or command that follows.
     fn argument(&mut self) -> Vec<Atom> {
+        self.nested(Self::argument_here)
+    }
+
+    fn argument_here(&mut self) -> Vec<Atom> {
         while self.peek().is_some_and(char::is_whitespace) {
             self.bump();
         }
@@ -531,6 +557,17 @@ mod tests {
 
     fn base(text: &str) -> Run {
         Run { text: text.to_owned(), rise: 0, depth: 0 }
+    }
+
+    #[test]
+    fn a_formula_nested_without_end_neither_overflows_nor_loses_its_text() {
+        for level in ["\\hat", "\\hat{", "\\frac{", "x^{", "\\sqrt[", "{", "x_\\sqrt"] {
+            let shown: String = runs(&format!("{}z", level.repeat(50_000))).into_iter().map(|run| run.text).collect();
+            assert!(shown.ends_with('z') || shown.ends_with('𝑧') || shown.contains('z'), "{level}");
+        }
+        // As deep as anyone writes: read as before.
+        let deep = format!("{}x{}", "x^{".repeat(20), "}".repeat(20));
+        assert_eq!(runs(&deep).last().map(|run| (run.rise, run.depth)), Some((40, 20)));
     }
 
     #[test]

@@ -2362,7 +2362,10 @@ impl PlatformInputHandler {
     /// See [`InputHandler::element_bounds`].
     pub fn element_bounds(&mut self) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.element_bounds(window, cx))
+            .update(|window, cx| {
+                let bounds = self.handler.element_bounds(window, cx)?;
+                Some(bounds.map(|p| p * window.zoom()))
+            })
             .ok()
             .flatten()
     }

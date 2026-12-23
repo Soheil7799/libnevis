@@ -2,7 +2,7 @@
 //! the pointer where it points.
 
 use gpui::{
-    AppContext, Bounds, Empty, FileDropEvent, Modifiers, MouseMoveEvent, PlatformInput, ScrollDelta, ScrollEvent,
+    AppContext, Bounds, Context, Empty, FileDropEvent, Modifiers, MouseMoveEvent, PlatformInput, ScrollDelta, ScrollEvent,
     WindowBounds, WindowOptions, point, px, size,
 };
 
@@ -33,6 +33,36 @@ fn a_zoomed_window_keeps_its_size_and_holds_less() {
                     assert_eq!((window.scale_factor(), window.viewport_size()), (scale, size(px(900.), px(600.))));
                 })
                 .unwrap();
+        },
+    );
+}
+
+/// A view that zooms its window, and counts what it hears of the window's bounds.
+struct Zooms(usize, Option<gpui::Subscription>);
+
+impl gpui::Render for Zooms {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+        Empty
+    }
+}
+
+#[test]
+fn a_view_that_watches_its_window_may_zoom_it() {
+    crate::headless(
+        |cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                cx.new(|cx| Zooms(0, Some(cx.observe_window_bounds(window, |view: &mut Zooms, _, _| view.0 += 1))))
+            })
+            .unwrap()
+        },
+        async |window, cx| {
+            window
+                .update(cx, |view, window, cx| {
+                    window.set_zoom(1.5, cx);
+                    assert!(view.1.is_some());
+                })
+                .unwrap();
+            window.update(cx, |view, window, _| assert_eq!((view.0, window.zoom()), (1, 1.5))).unwrap();
         },
     );
 }

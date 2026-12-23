@@ -21,6 +21,18 @@ pub fn save(path: &Path, text: &Rope) -> Result<Option<Stamp>, Error> {
     Ok(nevis_core::disk::write_with(path, |out| text.write_to(out))?)
 }
 
+/// `text` with "\n" for each "\r\n": what the editor works on (`is_crlf` says what to save).
+pub(crate) fn unix(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains("\r\n") { text.replace("\r\n", "\n").into() } else { text.into() }
+}
+
+/// Whether the file's first line ends in "\r\n" (a file from Windows).
+pub(crate) fn is_crlf(path: &Path) -> bool {
+    let mut line = Vec::new();
+    let read = fs::File::open(path).and_then(|file| io::BufRead::read_until(&mut io::BufReader::new(file), b'\n', &mut line));
+    read.is_ok() && line.ends_with(b"\r\n")
+}
+
 /// Renames `from` to `to`, failing (`AlreadyExists`) if `to` exists: checked and renamed in one
 /// step (`renameat2`'s `RENAME_NOREPLACE`), so a file made meanwhile is never replaced. Where
 /// the file system can't, a hard link and an unlink do the same.

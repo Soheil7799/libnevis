@@ -19,7 +19,8 @@ sum_tree, zlog, ztracing, ztracing_macro. Every other Zed crate is GPL-3.0 and n
 only as `loom-gpui`'s path dependencies, and loom's root `Cargo.toml` repeats Zed's three
 `[patch.crates-io]` entries (cargo ignores a path dependency's own).
 
-`all-patches-f98c2c1.diff` is the whole change on that commit, PRs and local edits together.
+`all-patches-f98c2c1.diff` is the change on that commit as first vendored, PRs and local edits
+together; what is marked `// nevis:` came later and is described below.
 
 ## Applied, in this order (diffs in `prs/`)
 
@@ -292,9 +293,12 @@ leaves every length given in pixels as it is. The window's `scale_factor` is the
 times the zoom, and its `viewport_size` and mouse position the platform's divided by it, so
 elements need to know nothing of it. What crosses to the platform is converted there: input
 events as they come in (`PlatformInput::unzoomed`: positions and exact scrolls), and the
-input-method rectangles (`PlatformInputHandler`), the window menu's place, the client inset, the
-input region and the visual viewport. `bounds`, `window_bounds`, `resize` and the insets stay in
-the desktop's pixels. Tested by `libnevis` `zoom_tests`. Upstream only with the maintainer's OK.
+input-method rectangles (`PlatformInputHandler`), the window menu's place, the client inset and
+corner radii, the input region, the visual viewport, the insets, a native view's hit test, the
+traffic lights, and an anchored popup's place, by its parent's zoom (`App::window_zoom`).
+`bounds`, `window_bounds` and `resize` stay in the desktop's pixels. Bounds observers hear of a
+new zoom after the current update, so that one may set it. The popup, insets, corner radii,
+native views and traffic lights were checked by reading only. Tested by `libnevis` `zoom_tests`. Upstream only with the maintainer's OK.
 
 Cached views stay in the accessibility tree (found by loom, 2026-12-23), marked `// nevis:` in
 `gpui/src/view.rs` `prepaint_view`. The tree is built anew each frame from the elements

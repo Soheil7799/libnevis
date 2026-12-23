@@ -1652,7 +1652,7 @@ impl Window {
             titlebar,
             focus,
             show,
-            kind,
+            mut kind,
             is_movable,
             app_owns_titlebar_drag,
             inactive_frame_interval,
@@ -1679,6 +1679,13 @@ impl Window {
         let initial_window_title = titlebar
             .as_ref()
             .and_then(|titlebar| titlebar.title.clone());
+
+        // nevis: a popup's place is given in its parent's pixels, zoomed; the platform's aren't.
+        if let crate::WindowKind::AnchoredPopup(popup) = &mut kind {
+            let zoom = cx.window_zoom(popup.parent);
+            popup.anchor_rect = popup.anchor_rect.map(|p| p * zoom);
+            popup.offset = popup.offset * zoom;
+        }
 
         let active_window_placement = cx.active_window_placement();
         // Explicit bounds only make sense on the display they were computed for.
@@ -2337,7 +2344,8 @@ impl Window {
                 // updated, in which case the event stays with GPUI.
                 handle
                     .update(&mut cx, |_, window, _| {
-                        window.hit_test_native_view(position)
+                        // nevis: in the zoomed window's pixels.
+                        window.hit_test_native_view(position / window.zoom)
                     })
                     .ok()
                     .flatten()
@@ -3178,6 +3186,18 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
+        self.measure(cx);
+        self.notify_bounds_observers(cx);
+    }
+
+    // nevis: split from `bounds_changed`, for `set_zoom`.
+    fn notify_bounds_observers(&mut self, cx: &mut App) {
+        self.bounds_observers
+            .clone()
+            .retain(|callback| callback(self, cx));
+    }
+
+    fn measure(&mut self, cx: &mut App) {
         let scale_factor = self.platform_window.scale_factor() * self.zoom;
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
@@ -3191,10 +3211,6 @@ impl Window {
         self.mouse_position = self.platform_window.mouse_position() / self.zoom;
 
         self.refresh();
-
-        self.bounds_observers
-            .clone()
-            .retain(|callback| callback(self, cx));
     }
 
     fn display_changed(handle: AnyWindowHandle, cx: &mut App) {
@@ -3270,7 +3286,13 @@ impl Window {
 
     /// Returns the regions of this window obscured by system UI and the keyboard.
     pub fn insets(&self) -> WindowInsets {
-        self.platform_window.insets()
+        // nevis: in the zoomed window's pixels.
+        let insets = self.platform_window.insets();
+        WindowInsets {
+            safe_area: insets.safe_area.map(|p| *p / self.zoom),
+            ime: insets.ime.map(|p| *p / self.zoom),
+            corner_radii: insets.corner_radii.map(|p| *p / self.zoom),
+        }
     }
 
     /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
@@ -3362,7 +3384,7 @@ impl Window {
     /// Intersects the visual viewport with the full layout area inset by system
     /// safe areas and keyboard occlusion. Unknown overlays cannot be excluded.
     pub fn fully_visible_bounds(&self) -> Bounds<Pixels> {
-        let insets = self.platform_window.insets().effective();
+        let insets = self.insets().effective();
         let viewport = self.viewport_size();
         let left = insets.left.max(Pixels::ZERO).min(viewport.width);
         let top = insets.top.max(Pixels::ZERO).min(viewport.height);
@@ -3434,6 +3456,8 @@ impl Window {
 
     /// Sets the client-drawn corner radii so platform effects can match the window's shape.
     pub fn set_client_corner_radii(&mut self, radii: Corners<Pixels>) {
+        // nevis: in the desktop's pixels.
+        let radii = radii.map(|radius| *radius * self.zoom);
         self.platform_window.set_client_corner_radii(radii);
     }
 
@@ -3471,7 +3495,9 @@ impl Window {
     /// Sets the position of the macOS traffic light buttons.
     #[cfg(target_os = "macos")]
     pub fn set_traffic_light_position(&self, position: Point<Pixels>) {
-        self.platform_window.set_traffic_light_position(position);
+        // nevis: in the desktop's pixels.
+        self.platform_window
+            .set_traffic_light_position(position * self.zoom);
     }
 
     /// Shows or hides the native macOS titlebar, including the traffic light buttons.
@@ -3534,11 +3560,16 @@ impl Window {
     /// icons, spacing and all other lengths. One pixel is `zoom` desktop pixels from then on, in
     /// `viewport_size`, `mouse_position`, events and elements alike; `scale_factor` includes it.
     /// `bounds`, `window_bounds` and `resize` stay in the desktop's pixels: the window itself
-    /// keeps its size.
+    /// keeps its size. Bounds observers hear of it once the current update ends, so a view may
+    /// call it from its own handlers. An input region (`set_input_region`) is to be set again.
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut App) {
         if self.zoom != zoom && zoom.is_finite() && zoom > 0. {
             self.zoom = zoom;
-            self.bounds_changed(cx);
+            if let Some(inset) = self.client_inset {
+                self.platform_window.set_client_inset(inset * zoom);
+            }
+            self.measure(cx);
+            self.defer(cx, |window, cx| window.notify_bounds_observers(cx));
         }
     }
 

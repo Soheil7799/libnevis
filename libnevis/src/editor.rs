@@ -57,6 +57,8 @@ mod caret;
 mod pointer_tests;
 #[cfg(test)]
 mod motion_tests;
+#[cfg(test)]
+mod keeping_tests;
 mod complete;
 mod find;
 mod goto;
@@ -452,6 +454,8 @@ pub struct Editor {
     drawings: RefCell<Drawings>,
     /// The files kept aside whose move failed at the note's first save, tried again at each save.
     unsettled: Vec<String>,
+    /// How many times another note took this one's place (`open`).
+    opened: usize,
     pictures: RefCell<HashMap<PathBuf, Picture>>,
     picture_wait: Option<Task<()>>,
     formulas: RefCell<HashMap<(String, u32), Rc<Formula>>>,
@@ -504,7 +508,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let rope = Rope::from_str(text);
+        let rope = Rope::from_str(&file::unix(text));
         let lines = rope.len_lines();
         let heights = scroll::Heights::new(line_chars(&rope, 0..lines));
         // A tab stop: Tab from the window's controls (a host's) comes to the text.
@@ -558,6 +562,7 @@ impl Editor {
             hand: false,
             disk,
             kept_mine: false,
+            opened: 0,
             asking: false,
             note: (disk.is_none() && !path.as_os_str().is_empty()).then_some("new file"),
             find: find::FindState::new(&style, cx),
@@ -736,7 +741,8 @@ impl Editor {
                 .unwrap_or(text.len())
     }
 
-    /// Replaces `range` (bytes) with `text`, the caret after it.
+    /// Replaces `range` (bytes) with `text`, the caret after it. No undo step is kept: the
+    /// steps before it then undo at the wrong places, so a host's change goes through `apply`.
     pub fn replace(&mut self, range: Range<usize>, text: &str) {
         // The composed text's underline goes with `marked`, as in `end_composition`.
         self.forget_marked();
@@ -785,6 +791,9 @@ impl Editor {
     /// (one character typed or deleted by a key).
     /// Returns whether it was an undo step (it changed the text).
     pub fn apply(&mut self, range: Range<usize>, text: &str, single: bool) -> bool {
+        // A composition this interrupts (a paste, a tick, a dropped file) is a step of its own:
+        // left out, the steps before it would undo at the wrong places.
+        self.end_composition();
         let start = self.snap(range.start);
         let range = start..self.snap(range.end).max(start);
         let old = self.rope.byte_slice(range.clone()).to_string();
@@ -1725,7 +1734,7 @@ impl Editor {
 
     /// After every notify: tells the host if the text changed, or became saved or unsaved.
     fn tell(&mut self, cx: &mut Context<Self>) {
-        let now = (self.version, self.history.is_modified());
+        let now = (self.version, self.is_modified());
         if now.0 != self.told.0 {
             cx.emit(Event::Edited);
         }
@@ -1835,7 +1844,7 @@ impl Editor {
     pub fn title(&self) -> String {
         format!(
             "{}{}{}",
-            if self.history.is_modified() { "● " } else { "" },
+            if self.is_modified() { "● " } else { "" },
             self.display_name(),
             self.note.map(|n| format!(" ({n})")).unwrap_or_default()
         )
@@ -1846,9 +1855,9 @@ impl Editor {
         Some(self.path.as_path()).filter(|p| !p.as_os_str().is_empty())
     }
 
-    /// The text differs from the file's (or a new note has text).
+    /// The text differs from the file's (or a new note has text, or some is being composed).
     pub fn is_modified(&self) -> bool {
-        self.history.is_modified()
+        self.history.is_modified() || self.compose.is_some()
     }
 
     /// Counted up by every change of the text.
@@ -1949,7 +1958,7 @@ impl Editor {
                 PromptLevel::Warning,
                 (
                     "The file changed on disk",
-                    "Saving will overwrite the changes made outside nevis.",
+                    "Saving will overwrite what another program wrote there.",
                 ),
                 &["Cancel", "Overwrite"],
                 |editor, choice, window, cx| {
@@ -1964,7 +1973,7 @@ impl Editor {
         }
         // A file whose move failed at the first save moves now, before the note is written.
         if !self.unsettled.is_empty() {
-            self.settle_attachments(true, window, cx);
+            let _ = self.settle_attachments(true, window, cx);
         }
         let path = self.path.clone();
         let Some(stamp) = self.save_to(&path, window, cx) else { return false };
@@ -1975,7 +1984,13 @@ impl Editor {
 
     /// Writes the text to `path`: its new stamp, or `None` once the user is told why not.
     fn save_to(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> Option<Option<Stamp>> {
-        match file::save(path, &self.rope) {
+        // The line breaks the file has: the text's are all "\n".
+        let saved = if file::is_crlf(&self.path) {
+            file::save(path, &Rope::from_str(&self.rope.to_string().replace('\n', "\r\n")))
+        } else {
+            file::save(path, &self.rope)
+        };
+        match saved {
             Ok(stamp) => Some(stamp),
             Err(err) => {
                 // The reason first: a narrow box cuts the rest.
@@ -1989,6 +2004,10 @@ impl Editor {
     /// The text is in its file now.
     fn saved(&mut self, cx: &mut Context<Self>) {
         self.history.mark_saved();
+        if self.compose.is_some() {
+            // The file has text still being composed, which may yet go.
+            self.history.forget_saved();
+        }
         self.kept_mine = false;
         self.note = None;
         cx.notify();
@@ -2011,30 +2030,32 @@ impl Editor {
     /// before replacing a file); the tab follows the file there.
     pub fn save_as_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // Written first: if that fails, the tab stays on its old file and no attachment moves.
-        if self.save_to(&path, window, cx).is_none() {
-            return;
-        }
+        let Some(stamp) = self.save_to(&path, window, cx) else { return };
         let first = self.path.as_os_str().is_empty();
         self.moved_to(path, window, cx);
+        self.disk = stamp;
         self.saved(cx);
         if first {
             // Pasted images move beside the note now it has a folder; their links follow, saved
             // again.
-            self.settle_attachments(false, window, cx);
-            if self.is_modified() {
-                self.write(true, window, cx);
+            // The links are saved before a file that didn't move is told: nothing is written
+            // while a question is open. (A save that fails tells that instead.)
+            let failed = self.settle_attachments(false, window, cx);
+            if (!self.is_modified() || self.write(true, window, cx))
+                && let Some(detail) = failed
+            {
+                self.alert("Some pasted images stay where they were", &detail, window, cx);
             }
         }
     }
 
     /// The file was renamed or moved to `path` (from the sidebar): the tab follows it, unsaved
-    /// changes kept.
+    /// changes kept. What another program wrote before the move still counts as changed on disk.
     pub fn moved_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.markdown = is_markdown(&path);
         self.heights.forget_all();
         self.syntax = Highlights::new(&path, self.rope.len_lines(), self.markdown);
         self.path = path;
-        self.disk = file::stamp(&self.path);
         self.watch(window, cx);
         cx.notify();
     }
@@ -2045,7 +2066,7 @@ impl Editor {
     }
 
     /// Before the tab closes: true if it may close now; otherwise asks about the unsaved
-    /// changes and sends `Event::Close` once they are saved or let go.
+    /// changes and sends `Event::CloseRequested` once they are saved or let go.
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.unless_unsaved(|_, _, cx| cx.emit(Event::CloseRequested), window, cx)
     }
@@ -2058,7 +2079,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.history.is_modified() {
+        if !self.is_modified() {
             return true;
         }
         if self.asking {
@@ -2132,10 +2153,11 @@ impl Editor {
     }
 
     /// Shows `path` in this editor instead (a new note if it isn't there yet), at `heading`.
+    /// Unsaved changes to the note shown now are lost: ask first (`is_modified`, `may_close`).
     pub fn open(&mut self, path: PathBuf, heading: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let disk = file::stamp(&path);
         let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
+            Ok(text) => file::unix(&text).into_owned(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(err) => {
                 let detail = format!("{err} ({})", path.display());
@@ -2145,6 +2167,7 @@ impl Editor {
         // Before `reload`: it picks the language from them.
         self.markdown = is_markdown(&path);
         self.path = path;
+        self.opened += 1;
         self.reload(&text, disk, window, cx);
         self.reading_reset(&text);
         self.note = disk.is_none().then_some("new file");
@@ -2188,7 +2211,7 @@ impl Editor {
             }
             Disk::Changed => {
                 let text = match std::fs::read_to_string(&self.path) {
-                    Ok(text) => text,
+                    Ok(text) => file::unix(&text).into_owned(),
                     Err(err) => {
                         eprintln!("libnevis: {}: {err}", self.path.display());
                         self.note = Some("changed on disk, unreadable");
@@ -2201,7 +2224,7 @@ impl Editor {
                     self.disk = now;
                     self.note = None;
                     cx.notify();
-                } else if !self.history.is_modified() {
+                } else if !self.is_modified() {
                     self.reload(&text, now, window, cx);
                 } else if !self.kept_mine {
                     let message = format!("“{}” changed on disk", self.display_name());
@@ -2243,7 +2266,7 @@ impl Editor {
     /// scroll kept about where they were.
     fn reload(&mut self, text: &str, stamp: Option<Stamp>, window: &mut Window, cx: &mut Context<Self>) {
         let caret = self.cursor();
-        self.rope = Rope::from_str(text);
+        self.rope = Rope::from_str(&file::unix(text));
         self.version += 1;
         self.styled = None;
         self.parsing = None;
@@ -2565,6 +2588,8 @@ impl Editor {
         if self.marked.is_some() || self.reading.on {
             return;
         }
+        // (one that only emptied the selection has nothing marked)
+        self.end_composition();
         let Some(e) = self.history.undo() else {
             return window.play_system_bell();
         };
@@ -2582,6 +2607,7 @@ impl Editor {
         if self.marked.is_some() || self.reading.on {
             return;
         }
+        self.end_composition();
         let Some(e) = self.history.redo() else {
             return window.play_system_bell();
         };

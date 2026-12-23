@@ -7,6 +7,18 @@ libnevis follows semantic versioning from 0.1.0. Each API change gets an entry h
 - GPUI's `Window` has `set_zoom(zoom, cx)` and `zoom()`: everything in the window drawn that many
   times as big, text, icons and spacing alike, the window itself its own size.
 - GPUI's cached views (`Entity::cached`) no longer vanish from what a screen reader gets.
+- Undo is right after an edit in the middle of a composition (a paste, a dropped file).
+- A note's first save writes its links to pasted images also when one is linked twice or another
+  is missing: the file kept links to where the images no longer were.
+- `Editor::moved_to` keeps in mind what another program wrote to the file before the move, so the
+  next save asks.
+- A save while text is composed leaves the note unsaved until the composition ends, and
+  `is_modified` is true while text is composed.
+- A file dropped on a note isn't linked in another one opened while it is copied.
+- Files with Windows line breaks keep them; `text()` has "\n" for each. A file with both kinds is
+  saved with its first line's.
+- A formula nested without end, a Gantt chart of billions of years or thousands of quotes in each
+  other no longer crash or freeze the app that shows them.
 
 ## 0.1.4 (2026-12-04)
 

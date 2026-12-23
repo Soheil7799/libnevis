@@ -130,6 +130,9 @@ fn when(tasks: &[Task], index: usize, timing: &[String], format: &str, weekends:
     (start, end)
 }
 
+/// The longest a task lasts (a century): a chart in someone's note must not take forever.
+const LONGEST: f64 = 36_500.0 * DAY;
+
 /// A length (`3d`, `2w`, `12h`, `30m`, `1.5d`): in seconds, and whether it counts days.
 fn length(text: &str) -> Option<(f64, bool)> {
     let digits = text.find(|c: char| !c.is_ascii_digit() && c != '.')?;
@@ -145,7 +148,7 @@ fn length(text: &str) -> Option<(f64, bool)> {
         "y" => (365.0 * DAY, false),
         _ => return None,
     };
-    Some((number * unit, days))
+    Some(((number * unit).min(LONGEST), days))
 }
 
 /// `days` working days from `start`, Saturdays and Sundays not counting.
@@ -260,7 +263,10 @@ pub fn layout(gantt: &Gantt, sections: &[(f64, f64)], title: (f64, f64), room: f
     let axis = top + gantt.tasks.len() as f64 * ROW + 4.0;
     // Ticks every so often: the shortest step that leaves room for their dates.
     let steps = [3600.0, 3.0 * 3600.0, 6.0 * 3600.0, 12.0 * 3600.0, DAY, 2.0 * DAY, 7.0 * DAY, 14.0 * DAY, 30.0 * DAY, 91.0 * DAY, 365.0 * DAY];
-    let step = steps.into_iter().find(|step| step * scale >= TICK_GAP).unwrap_or(365.0 * DAY);
+    let step = steps.into_iter().find(|step| step * scale >= TICK_GAP).unwrap_or_else(|| {
+        // (whole years, as many as leave room)
+        365.0 * DAY * (TICK_GAP / (365.0 * DAY * scale)).ceil()
+    });
     let mut ticks = Vec::new();
     let mut time = (first / step).ceil() * step;
     // Weeks start on Mondays (1970-01-05 was one), longer steps on the first of a month.
@@ -358,6 +364,15 @@ mod tests {
     use super::*;
 
     const DAY: f64 = 86_400.0;
+
+    #[test]
+    fn a_task_of_a_billion_years_is_drawn_at_once() {
+        for task in ["2026-01-01, 9999999999y", "2026-01-01, 99999999999d", "0001-01-01, 9999-12-31"] {
+            let gantt = parse(&format!("gantt\nexcludes weekends\nA : {task}\nB : 999999y")).unwrap();
+            let layout = layout(&gantt, &[], (0.0, 0.0), 700.0);
+            assert!((1..=20).contains(&layout.ticks.len()), "{task}: {}", layout.ticks.len());
+        }
+    }
 
     fn date(year: i64, month: u32, day: u32) -> f64 {
         days_from_civil(year, month, day) as f64 * DAY

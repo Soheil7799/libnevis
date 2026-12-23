@@ -997,6 +997,8 @@ pub(crate) struct WindowUpdateEntry {
     window_id: WindowId,
     bounds: WindowBounds,
     display_id: Option<DisplayId>,
+    // nevis: `Window::zoom`.
+    zoom: f32,
 }
 
 impl App {
@@ -1681,6 +1683,20 @@ impl App {
         {
             state.bounds = window.last_window_bounds();
             state.display_id = window.display_id();
+            state.zoom = window.zoom();
+        }
+    }
+
+    // nevis:
+    /// The zoom of `window` (`Window::zoom`), which may be the one being updated now; 1 once it
+    /// is closed.
+    pub(crate) fn window_zoom(&mut self, window: AnyWindowHandle) -> f32 {
+        let updating = self.window_update_stack.iter().rev();
+        match updating.into_iter().find(|state| state.window_id == window.id) {
+            Some(state) => state.zoom,
+            None => window
+                .update(self, |_, window, _| window.zoom())
+                .unwrap_or(1.),
         }
     }
 
@@ -1701,6 +1717,7 @@ impl App {
                         window_id: id,
                         bounds: window.last_window_bounds(),
                         display_id: window.display_id(),
+                        zoom: window.zoom(),
                     });
                     let root_view = build_root_view(&mut window, cx);
                     cx.window_update_stack.pop();
@@ -3425,6 +3442,7 @@ impl App {
                 window_id: window.handle.id,
                 bounds: window.last_window_bounds(),
                 display_id: window.display_id(),
+                zoom: window.zoom(),
             });
             update(Some((root_view, &mut window, cx)));
             fn trail(window_id: WindowId, window: Box<Window>, cx: &mut App) -> Option<()> {
